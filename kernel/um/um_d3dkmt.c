@@ -283,6 +283,8 @@ typedef struct {
     UINT64   gpu_va;                  /* a monitored fence's value page, in the GPU's view (a miniport's) */
     int      locks;
     bool     lock_readonly;
+    UINT32   lock_flags;
+    Memory  *lock_mem;                /* alternate aperture with a different footprint */
     UINT32   resource;                /* an allocation's resource (its handle), or 0 */
     bool     shareable;               /* a resource or fence made to be shared by an NT handle */
     void    *priv;                    /* a shareable resource's allocation: its private driver data;
@@ -448,9 +450,10 @@ static void object_free(Proc *q, Object *o, UmProcess *p)
     kfree(o->priv);
     kfree(o->rpriv);
     if (o->kind == K_ALLOC) {
-        if (o->va && p) um_unmap_view_at(p, o->va, o->mem);
+        if (o->va && p) um_unmap_view_at(p, o->va, o->lock_mem ? o->lock_mem : o->mem);
         if (o->luid == BASIC_LUID_LO) q->usage -= o->mem->size;
         else DxgkRenderDestroyAllocation(o->luid, o->kmd);
+        if (o->lock_mem) mem_unref(o->lock_mem);
         mem_unref(o->mem);
     } else if (o->kind == K_DEVICE) {
         if (o->luid != BASIC_LUID_LO) DxgkRenderDestroyDevice(o->luid, o->kmd);
@@ -724,26 +727,58 @@ static UINT32 destroy_allocation2(Proc *q, const DestroyAllocation2 *a, const UI
     return ST_OK;
 }
 
-static UINT32 lock_allocation(Proc *q, Lock2 *a, UmProcess *p, bool readonly)
+static UINT32 lock_allocation(Proc *q, Lock2 *a, UmProcess *p, bool readonly, DxgkLegacyCpuLock *request)
 {
+    const UINT32 flags = request ? request->flags : 0;
+    const UINT32 aperture_flags = DXGK_LEGACY_LOCK_ACQUIRE_APERTURE | DXGK_LEGACY_LOCK_ALTERNATE_VA;
     Object *o = object(q, a->alloc, K_ALLOC);
     if (!o || o->device != a->device) return ST_INVALID_PARAM;
-    if (o->locks && readonly != o->lock_readonly) return ST_INVALID_PARAM;
+    if (o->locks && (readonly != o->lock_readonly || ((flags ^ o->lock_flags) & aperture_flags) ||
+                     (flags & aperture_flags))) return ST_INVALID_PARAM;
     if (!o->locks) {
-        if (o->kmd) {
-            NT_STATUS st = DxgkRenderLegacyCpuAccess(o->luid, o->kmd, o->mem->f, o->mem->n,
-                                                     DXGK_LEGACY_CPU_READBACK);
+        Memory *view = o->mem;
+        if (flags & DXGK_LEGACY_LOCK_ACQUIRE_APERTURE) {
+            if (!o->kmd) return ST_NOT_SUPPORTED;
+            NT_STATUS st = DxgkRenderLegacyCpuAccess(o->luid, o->kmd, NULL, 0, DXGK_LEGACY_CPU_PREPARE, request);
             if (!NT_SUCCESS_(st)) return (UINT32)st;
+            if (!request->bytes || request->bytes > MAX_ALLOC) {
+                DxgkRenderLegacyCpuAccess(o->luid, o->kmd, NULL, 0, DXGK_LEGACY_CPU_CANCEL, NULL);
+                return ST_INVALID_PARAM;
+            }
+            const UINT64 pages = ALIGN_UP(request->bytes, PAGE_SIZE) / PAGE_SIZE;
+            if (pages != view->n) {
+                view = kzalloc(sizeof(*view));
+                if (!view || !(view->f = um_alloc_frames(pages))) {
+                    kfree(view);
+                    DxgkRenderLegacyCpuAccess(o->luid, o->kmd, NULL, 0, DXGK_LEGACY_CPU_CANCEL, NULL);
+                    return ST_NO_MEMORY;
+                }
+                view->refs = 1;
+                view->n = pages;
+                view->size = request->bytes;
+                o->lock_mem = view;
+            }
         }
-        __atomic_add_fetch(&o->mem->refs, 1, __ATOMIC_ACQ_REL);     /* view ref: callback on failure or teardown */
-        o->va = um_map_frames_view(p, o->mem->f, o->mem->n, readonly ? 0x02 /* PAGE_READONLY */ : 0x04 /* PAGE_READWRITE */,
-                                  mem_unref, o->mem);
+        if (o->kmd) {
+            NT_STATUS st = DxgkRenderLegacyCpuAccess(o->luid, o->kmd, view->f, view->n, DXGK_LEGACY_CPU_READBACK, request);
+            if (!NT_SUCCESS_(st)) {
+                if (flags & DXGK_LEGACY_LOCK_ACQUIRE_APERTURE)
+                    DxgkRenderLegacyCpuAccess(o->luid, o->kmd, NULL, 0, DXGK_LEGACY_CPU_CANCEL, NULL);
+                if (o->lock_mem) { mem_unref(o->lock_mem); o->lock_mem = NULL; }
+                return (UINT32)st;
+            }
+        }
+        __atomic_add_fetch(&view->refs, 1, __ATOMIC_ACQ_REL);     /* view ref: callback on failure or teardown */
+        o->va = um_map_frames_view(p, view->f, view->n, readonly ? 0x02 /* PAGE_READONLY */ : 0x04 /* PAGE_READWRITE */,
+                                  mem_unref, view);
         if (!o->va) {
-            if (o->kmd) DxgkRenderLegacyCpuAccess(o->luid, o->kmd, NULL, 0, DXGK_LEGACY_CPU_CANCEL);
+            if (o->kmd) DxgkRenderLegacyCpuAccess(o->luid, o->kmd, NULL, 0, DXGK_LEGACY_CPU_CANCEL, NULL);
+            if (o->lock_mem) { mem_unref(o->lock_mem); o->lock_mem = NULL; }
             return ST_NO_MEMORY;                                  /* map failure consumed the view reference */
         }
     }
     o->lock_readonly = readonly;
+    o->lock_flags = flags;
     o->locks++;
     a->data = o->va;
     return ST_OK;
@@ -754,11 +789,15 @@ static UINT32 unlock2(Proc *q, const Unlock2 *a, UmProcess *p)
     Object *o = object(q, a->alloc, K_ALLOC);
     if (!o || o->device != a->device || !o->locks) return ST_INVALID_PARAM;
     if (!--o->locks) {
-        um_unmap_view_at(p, o->va, o->mem);
+        Memory *view = o->lock_mem ? o->lock_mem : o->mem;
+        um_unmap_view_at(p, o->va, view);
         o->va = 0;
-        if (o->kmd) return (UINT32)DxgkRenderLegacyCpuAccess(o->luid, o->kmd, o->mem->f, o->mem->n,
-                                                           o->lock_readonly ? DXGK_LEGACY_CPU_CANCEL :
-                                                                              DXGK_LEGACY_CPU_WRITEBACK);
+        UINT32 st = ST_OK;
+        if (o->kmd) st = (UINT32)DxgkRenderLegacyCpuAccess(o->luid, o->kmd, view->f, view->n,
+            o->lock_readonly ? DXGK_LEGACY_CPU_CANCEL : DXGK_LEGACY_CPU_WRITEBACK, NULL);
+        if (o->lock_mem) { mem_unref(o->lock_mem); o->lock_mem = NULL; }
+        o->lock_flags = 0;
+        return st;
     }
     return ST_OK;
 }
@@ -1567,24 +1606,28 @@ static UINT64 sys_dxgk(UINT64 op, UINT64 args, UINT64 a3, UINT64 a4)
         um_unlock(&g_lock);
         return st;
     }
-    case OP_LOCK2: SIMPLE(Lock2, lock_allocation(q_, &a_, p, false));
+    case OP_LOCK2: SIMPLE(Lock2, lock_allocation(q_, &a_, p, false, NULL));
     case OP_UNLOCK2: SIMPLE(Unlock2, unlock2(q_, &a_, p));
     case OP_LOCK_LEGACY: {
         LockLegacy a;
         if (!in(&a, args, sizeof(a))) return ST_ACCESS_VIOLATION;
-        /* Whole linear allocations. No rename, page subset, aperture
-         * swizzle, alternate VA or requests that bypass GPU sync. */
+        /* Whole allocations with synchronized access. */
         const UINT32 supported = 0x01u /* ReadOnly */ | 0x02u /* WriteOnly */ |
-                                 0x04u /* DoNotWait */ | 0x10u /* LockEntire */ | 0x20u /* DoNotEvict */;
+                                 0x04u /* DoNotWait */ | 0x10u /* LockEntire */ | 0x20u /* DoNotEvict */ |
+                                 DXGK_LEGACY_LOCK_ACQUIRE_APERTURE | DXGK_LEGACY_LOCK_ALTERNATE_VA;
         if ((a.flags & 3) == 3 || a.count || a.pages) return ST_INVALID_PARAM;
+        if ((a.flags & DXGK_LEGACY_LOCK_ALTERNATE_VA) && !(a.flags & DXGK_LEGACY_LOCK_ACQUIRE_APERTURE))
+            return ST_INVALID_PARAM;
         if (!(a.flags & 0x10u) || (a.flags & ~supported)) return ST_NOT_SUPPORTED;
         Lock2 lock = {.device = a.device, .alloc = a.alloc};
+        DxgkLegacyCpuLock request = {.flags = a.flags, .private_data = a.private_data};
         um_lock(&g_lock);
         Proc *q = proc_of(p, false);
-        UINT32 st = lock_allocation(q, &lock, p, (a.flags & 1) != 0);
+        UINT32 st = lock_allocation(q, &lock, p, (a.flags & 1) != 0, &request);
         Memory *view = NULL;
         if (st == ST_OK) {
-            view = object(q, a.alloc, K_ALLOC)->mem;
+            Object *o = object(q, a.alloc, K_ALLOC);
+            view = o->lock_mem ? o->lock_mem : o->mem;
             __atomic_add_fetch(&view->refs, 1, __ATOMIC_ACQ_REL);
         }
         um_unlock(&g_lock);
@@ -1595,7 +1638,7 @@ static UINT64 sys_dxgk(UINT64 op, UINT64 args, UINT64 a3, UINT64 a4)
                 um_lock(&g_lock);
                 q = proc_of(p, false);
                 Object *o = object(q, a.alloc, K_ALLOC);
-                if (o && o->mem == view && o->va == lock.data && o->locks) {
+                if (o && (o->lock_mem ? o->lock_mem : o->mem) == view && o->va == lock.data && o->locks) {
                     if (o->locks == 1) o->lock_readonly = true;    /* only discard this lock's data */
                     const Unlock2 ul = {a.device, a.alloc};
                     unlock2(q, &ul, p);

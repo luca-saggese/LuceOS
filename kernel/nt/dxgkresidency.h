@@ -15,12 +15,23 @@ typedef enum {
     DXGK_LEGACY_CPU_READBACK,
     DXGK_LEGACY_CPU_WRITEBACK,
     DXGK_LEGACY_CPU_CANCEL,
+    DXGK_LEGACY_CPU_PREPARE,
 } DxgkLegacyCpuOp;
+
+enum {
+    DXGK_LEGACY_LOCK_ACQUIRE_APERTURE = 0x40,
+    DXGK_LEGACY_LOCK_ALTERNATE_VA = 0x200,
+};
+
+typedef struct {
+    UINT32 flags, private_data;
+    UINT64 bytes;
+} DxgkLegacyCpuLock;
 
 /* Legacy CPU locks expose owned system pages. Copy from/to VRAM only
  * while the allocation is idle. No-op on modern render adapters. */
 NT_STATUS DxgkRenderLegacyCpuAccess(UINT64 luid, UINT32 allocation, const PADDR *frames,
-                                    UINT64 count, DxgkLegacyCpuOp op);
+                                    UINT64 count, DxgkLegacyCpuOp op, DxgkLegacyCpuLock *request);
 
 typedef struct {
     void *private_data;

@@ -335,7 +335,7 @@ typedef struct DxgkGlobal {
     UINT64          size;
     int             seg;                   /* (an index into seg[]) */
     DxgkLegacyRange legacy_range;
-    bool            legacy_writable, legacy_cpu_visible;
+    bool            legacy_writable, legacy_cpu_visible, legacy_protected, legacy_swizzled;
     void           *priv;                  /* the private driver data it was made with (DxgkDdiOpenAllocation's) */
     UINT32          priv_size;
 } DxgkGlobal;
@@ -351,6 +351,9 @@ typedef struct DxgkAlloc {
     bool            closing;
     bool            quarantined;            /* may still be accessed by DMA (atomic) */
     bool            cpu_access;             /* CPU has a writable staging view */
+    bool            swizzle_acquired;
+    UINT32          swizzle_id, swizzle_private;
+    UINT64          swizzle_phys, swizzle_bytes;
 } DxgkAlloc;
 
 static DxgkDriver  *g_drivers;
@@ -2523,11 +2526,31 @@ static void global_unref(DxgkAdapter *a, DxgkGlobal *g)
     if (!--g->refs) global_free(a, g, true);
 }
 
+static NT_STATUS legacy_release_swizzle(DxgkAdapter *a, DxgkAlloc *al)
+{
+    if (!al->swizzle_acquired) return NT_STATUS_SUCCESS;
+    DXGKARG_RELEASESWIZZLINGRANGE req = {
+        .hAllocation = al->g->kmd, .RangeId = al->swizzle_id, .PrivateDriverData = al->swizzle_private,
+    };
+    NtDriverTrace t = NtDriverTraceBegin("wddm", a->drv->service, "Allocation.ReleaseSwizzlingRange");
+    NtDriverTracePoint(t, "range", req.RangeId);
+    NT_STATUS st = a->drv->full.DxgkDdiReleaseSwizzlingRange(a->ctx, &req);
+    NtDriverTraceEnd(t, (UINT32)st);
+    if (st == NT_STATUS_SUCCESS) {
+        a->legacy_mem.swizzling_ids &= ~(UINT64_C(1) << req.RangeId);
+        al->swizzle_acquired = false;
+    } else {
+        __atomic_store_n(&al->quarantined, true, __ATOMIC_RELEASE);
+    }
+    return NT_SUCCESS_(st) && st != NT_STATUS_SUCCESS ? NT_STATUS_INVALID_DEVICE_REQUEST : st;
+}
+
 static void alloc_close(DxgkAdapter *a, DxgkAlloc *al, bool call_driver)
 {
     const DRIVER_INITIALIZATION_DATA *ddi = &a->drv->full;
     DXGKARG_CLOSEALLOCATION c = { 1, &al->devspec };
     if (call_driver) {
+        if (legacy_release_swizzle(a, al) != NT_STATUS_SUCCESS) return;
         for (DxgkRange *r = al->dev->proc ? al->dev->proc->ranges : NULL; r; r = r->next)
             if (r->alloc == al->handle) range_unmap(a, al->dev->proc, r);
         if (al->devspec) ddi->DxgkDdiCloseAllocation(al->dev->kmd, &c);
@@ -3521,9 +3544,8 @@ static NT_STATUS alloc_open(DxgkAdapter *a, DxgkDev *d, DxgkGlobal *g, bool crea
  * is zeroed before any driver/user access to avoid exposing old VRAM. */
 static NT_STATUS place_legacy(DxgkAdapter *a, DxgkGlobal *g, const DXGK_ALLOCATIONINFO *ai, UINT64 bytes)
 {
-    const UINT32 unsupported = 0x00000002u /* PermanentSysMem */ | 0x00000008u /* Protected */ |
+    const UINT32 unsupported = 0x00000002u /* PermanentSysMem */ |
                                0x00000010u /* ExistingSysMem */ | 0x00000020u /* ExistingKernelSysMem */ |
-                               0x00000040u /* FromEndOfSegment */ | 0x00000080u /* Swizzled */ |
                                0x00000400u /* UseAlternateVA */;
     if (!bytes || bytes > (1ull << 30) || (ai->Flags & unsupported)) return NT_STATUS_NOT_SUPPORTED;
 
@@ -3531,12 +3553,14 @@ static NT_STATUS place_legacy(DxgkAdapter *a, DxgkGlobal *g, const DXGK_ALLOCATI
     if (ai->SupportedReadSegmentSet) set &= ai->SupportedReadSegmentSet;
     for (UINT32 i = 0; i < a->legacy_mem.count; i++)
         if (a->legacy_mem.segments[i].flags & DXGK_SEGMENT_PITCH_ALIGNMENT) set &= ~(1u << i);
-    if (!DxgkLegacyReserveVisible(&a->legacy_mem, set, ai->PreferredSegment & 31, bytes, ai->Alignment,
-                                  &g->legacy_range))
+    if (!DxgkLegacyReserveVisibleEx(&a->legacy_mem, set, ai->PreferredSegment, bytes, ai->Alignment,
+                                    ai->Flags, false, &g->legacy_range))
         return ST_NO_VIDEO_MEMORY;
     const UINT32 segment_bit = 1u << (g->legacy_range.segment - 1);
     g->legacy_writable = (ai->SupportedWriteSegmentSet & segment_bit) != 0;
     g->legacy_cpu_visible = (ai->Flags & 1u /* CpuVisible */) != 0;
+    g->legacy_protected = (ai->Flags & 0x8u /* Protected */) != 0;
+    g->legacy_swizzled = (ai->Flags & 0x80u /* Swizzled */) != 0;
     void *base = nt_MmMapIoSpace((INT64)g->legacy_range.cpu_phys, g->legacy_range.size, 0 /* MmNonCached */);
     if (!base) {
         DxgkLegacyRelease(&a->legacy_mem, &g->legacy_range);
@@ -3830,7 +3854,7 @@ static NT_STATUS pin_legacy_allocation(DxgkAdapter *a, DxgkCtx *c, UINT32 alloca
 {
     DxgkAlloc *al = a->allocs;
     while (al && al->handle != allocation) al = al->next;
-    if (!al || al->dev != c->dev || !al->devspec || al->closing || al->cpu_access || !al->g->legacy_range.segment ||
+    if (!al || al->dev != c->dev || !al->devspec || al->closing || al->cpu_access || al->swizzle_acquired || !al->g->legacy_range.segment ||
         (write && !al->g->legacy_writable) || __atomic_load_n(&al->quarantined, __ATOMIC_ACQUIRE))
         return NT_STATUS_INVALID_PARAMETER;
     const DxgkLegacyRange *r = &al->g->legacy_range;
@@ -3848,37 +3872,108 @@ void DxgkRenderUnpinLegacyAllocation(DxgkLegacyPin *pin, bool safe)
     __atomic_sub_fetch(&pin->pins, 1, __ATOMIC_RELEASE);
 }
 
+static NT_STATUS legacy_acquire_swizzle(DxgkAdapter *a, DxgkAlloc *al, DxgkLegacyCpuLock *request)
+{
+    const DRIVER_INITIALIZATION_DATA *ddi = &a->drv->full;
+    const DxgkLegacyRange *r = &al->g->legacy_range;
+    const bool alternate = (request->flags & DXGK_LEGACY_LOCK_ALTERNATE_VA) != 0;
+    if (!(request->flags & DXGK_LEGACY_LOCK_ACQUIRE_APERTURE) ||
+        !ddi->DxgkDdiAcquireSwizzlingRange || !ddi->DxgkDdiReleaseSwizzlingRange)
+        return NT_STATUS_NOT_SUPPORTED;
+
+    UINT32 count = a->legacy_mem.swizzling_count < 64 ? a->legacy_mem.swizzling_count : 64;
+    UINT32 id = 0;
+    while (id < count && (a->legacy_mem.swizzling_ids & (UINT64_C(1) << id))) id++;
+    if (id == count) return NT_STATUS_DEVICE_BUSY;
+
+    DXGKARG_ACQUIRESWIZZLINGRANGE req = {
+        .hAllocation = al->g->kmd, .PrivateDriverData = request->private_data,
+        .RangeId = id, .SegmentId = r->segment, .RangeSize = al->g->size, .CPUTranslatedAddress = r->cpu_phys,
+    };
+    NtDriverTrace t = NtDriverTraceBegin("wddm", a->drv->service, "Allocation.AcquireSwizzlingRange");
+    NtDriverTracePoint(t, "flags", request->flags);
+    NtDriverTracePoint(t, "private-data", req.PrivateDriverData);
+    NtDriverTracePoint(t, "range", id);
+    NtDriverTracePoint(t, "segment", req.SegmentId);
+    NtDriverTracePoint(t, "requested-bytes", req.RangeSize);
+    NT_STATUS st = ddi->DxgkDdiAcquireSwizzlingRange(a->ctx, &req);
+    NtDriverTracePoint(t, "returned-address", req.CPUTranslatedAddress);
+    NtDriverTracePoint(t, "returned-bytes", req.RangeSize);
+    NtDriverTraceEnd(t, (UINT32)st);
+    if (st != NT_STATUS_SUCCESS) return NT_SUCCESS_(st) ? NT_STATUS_INVALID_DEVICE_REQUEST : st;
+
+    a->legacy_mem.swizzling_ids |= UINT64_C(1) << id;
+    al->swizzle_acquired = true;
+    al->swizzle_id = id;
+    al->swizzle_private = request->private_data;
+    const UINT64 phys = req.CPUTranslatedAddress, bytes = req.RangeSize;
+    const bool allocation_memory = bytes <= r->size &&
+        r->cpu_phys && phys == r->cpu_phys;
+    if (!phys || !bytes || bytes > (1ull << 30) || phys >= PHYSMAP_SIZE || bytes > PHYSMAP_SIZE - phys ||
+        (!alternate && (phys != r->cpu_phys || bytes != al->g->size)) ||
+        (!allocation_memory && !DxgkLegacyResourceContains(a->xlat, phys, bytes))) {
+        legacy_release_swizzle(a, al);
+        return NT_STATUS_INVALID_PARAMETER;
+    }
+    al->swizzle_phys = phys;
+    al->swizzle_bytes = bytes;
+    request->bytes = bytes;
+    return NT_STATUS_SUCCESS;
+}
+
 NT_STATUS DxgkRenderLegacyCpuAccess(UINT64 luid, UINT32 allocation, const PADDR *frames,
-                                    UINT64 count, DxgkLegacyCpuOp op)
+                                    UINT64 count, DxgkLegacyCpuOp op, DxgkLegacyCpuLock *request)
 {
     render_lock();
     DxgkAdapter *a = render_adapter(luid);
     if (!a || !a->physical_dma) {
         render_unlock();
-        return a ? NT_STATUS_SUCCESS : ST_DEVICE_REMOVED;
+        return !a ? ST_DEVICE_REMOVED : op == DXGK_LEGACY_CPU_PREPARE ? NT_STATUS_NOT_SUPPORTED : NT_STATUS_SUCCESS;
     }
     lock(a);
     DxgkAlloc *al = a->allocs;
     while (al && al->handle != allocation) al = al->next;
     NT_STATUS st = NT_STATUS_INVALID_PARAMETER;
-    bool read = op == DXGK_LEGACY_CPU_READBACK;
-    if (al && !al->closing && al->g->legacy_range.segment && al->g->legacy_cpu_visible) {
+    const bool read = op == DXGK_LEGACY_CPU_READBACK;
+    if (al && !al->closing && al->g->legacy_cpu_visible && !al->g->legacy_protected &&
+        (read || op == DXGK_LEGACY_CPU_PREPARE) && (!request || !(request->flags & 4u /* DoNotWait */))) {
+        /* Retire already queued GPU work before mapping a CPU view. Holding
+         * the adapter lock keeps new render packets from pinning it. */
+        for (UINT32 i = 0, limit = 2 * TDR_TICKS + 100;
+             i < limit && __atomic_load_n(&al->pins, __ATOMIC_ACQUIRE); i++) {
+            INT64 delay = -10000LL * 10;
+            nt_KeWaitForSingleObject(&a->sch_progress, 0, 0, 0, &delay);
+        }
+    }
+    if (al && !al->closing && al->g->legacy_protected) {
+        st = (NT_STATUS)0xC0000022u;                          /* STATUS_ACCESS_DENIED */
+    } else if (al && !al->closing && al->g->legacy_range.segment && al->g->legacy_cpu_visible) {
         if (op == DXGK_LEGACY_CPU_CANCEL) {
             al->cpu_access = false;
-            st = NT_STATUS_SUCCESS;
+            st = legacy_release_swizzle(a, al);
         } else if (__atomic_load_n(&al->quarantined, __ATOMIC_ACQUIRE)) {
             st = ST_DEVICE_REMOVED;
         } else if (__atomic_load_n(&al->pins, __ATOMIC_ACQUIRE) || (read && al->cpu_access)) {
             st = (NT_STATUS)0xC01E0102u;                       /* STATUS_GRAPHICS_ALLOCATION_BUSY */
-        } else if ((read || al->cpu_access) && frames && count == al->g->size / PAGE_SIZE) {
-            UINT64 size = al->g->size;
-            UINT8 *video = nt_MmMapIoSpace((INT64)al->g->legacy_range.cpu_phys, size, 0 /* MmNonCached */);
+        } else if (op == DXGK_LEGACY_CPU_PREPARE) {
+            if (request && !al->cpu_access && !al->swizzle_acquired) st = legacy_acquire_swizzle(a, al, request);
+        } else if (read && al->g->legacy_swizzled && !al->swizzle_acquired) {
+            st = NT_STATUS_NOT_SUPPORTED;
+        } else if ((read || al->cpu_access) && frames) {
+            const UINT64 size = al->swizzle_acquired ? al->swizzle_bytes : al->g->size;
+            const PADDR phys = al->swizzle_acquired ? al->swizzle_phys :
+                al->g->legacy_range.cpu_phys;
+            UINT8 *video = NULL;
+            if (count == (size + PAGE_SIZE - 1) / PAGE_SIZE)
+                video = nt_MmMapIoSpace((INT64)phys, size, 0 /* MmNonCached */);
             if (video) {
-                for (UINT64 i = 0; i < count; i++) {
+                for (UINT64 i = 0, left = size; left; i++) {
+                    const UINT64 bytes = left < PAGE_SIZE ? left : PAGE_SIZE;
                     void *system = (void *)(uintptr_t)(PHYSMAP_BASE + frames[i]);
                     UINT8 *page = video + i * PAGE_SIZE;
-                    if (read) memcpy(system, page, PAGE_SIZE);
-                    else memcpy(page, system, PAGE_SIZE);
+                    if (read) memcpy(system, page, bytes);
+                    else memcpy(page, system, bytes);
+                    left -= bytes;
                 }
                 nt_MmUnmapIoSpace(video, size);
                 st = NT_STATUS_SUCCESS;
@@ -3886,9 +3981,11 @@ NT_STATUS DxgkRenderLegacyCpuAccess(UINT64 luid, UINT32 allocation, const PADDR 
                 st = NT_STATUS_NO_MEMORY;
             }
         }
-        if (op != DXGK_LEGACY_CPU_CANCEL) {
-            if (read && NT_SUCCESS_(st)) al->cpu_access = true;
-            if (!read) al->cpu_access = false;                 /* no visible view after unlock */
+        if (read && NT_SUCCESS_(st)) al->cpu_access = true;
+        if (op == DXGK_LEGACY_CPU_WRITEBACK) {
+            al->cpu_access = false;
+            NT_STATUS release = legacy_release_swizzle(a, al);
+            if (st == NT_STATUS_SUCCESS) st = release;
         }
     }
     unlock(a);
