@@ -51,7 +51,8 @@ static void ob_unlock(volatile UINT32 *owner)
  * Global object type registry
  * ----------------------------------------------------------------------- */
 POBJECT_TYPE ObpDirectoryType;
-POBJECT_TYPE ObpProcessType;
+POBJECT_TYPE ObpProcessType = NULL;
+extern POBJECT_TYPE nt_PsProcessType __attribute__((alias("ObpProcessType")));
 POBJECT_TYPE ObpThreadType;
 POBJECT_TYPE ObpEventType;
 POBJECT_TYPE ObpMutantType;

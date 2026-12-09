@@ -3277,6 +3277,7 @@ void um_set_layout(UmProcess *p, bool wow)
     p->wow = wow;
     UINT64 peb = wow ? UM32_PEB_VA : UM_PEB_VA;
     p->lay.peb = peb;
+    p->wow_process.peb32 = wow ? peb : 0;
     p->lay.ldr_info = peb + 0x1000;
     p->lay.params = peb + UM_PARAMS_OFF;
     p->lay.stubs = peb + UM_STUBS_OFF;
@@ -3340,6 +3341,7 @@ UmProcess *um_spawn_image(RamNode *exe, RamNode *cwd, UmConsole *con, bool yield
     UmProcess *p = kzalloc(sizeof(*p));
     if (!p) { ksnprintf(err, err_cap, "Out of memory"); return NULL; }
     strncpy(p->name, exe->name, sizeof(p->name) - 1);
+    strncpy(p->nt_image_name, exe->name, sizeof(p->nt_image_name) - 1);
     p->pid = um_new_id();
     p->parent_pid = UmCurrent() ? UmCurrent()->pid : 0;
     p->create_time = um_now_100ns();

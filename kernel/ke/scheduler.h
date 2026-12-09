@@ -55,6 +55,15 @@ typedef struct ThreadContext {
     uint64_t rflags;
 } ThreadContext;
 
+struct UmProcess;
+struct Thread;
+typedef struct NtAttachState {
+    struct NtAttachState *previous;
+    struct UmProcess *previous_process, *pinned;
+    struct Thread *thread;
+    UINT64 previous_cr3;
+} NtAttachState;
+
 /* Kernel Thread (KTHREAD in NT parlance) */
 typedef struct Thread {
     /* Scheduler linkage (must be first for list manipulation) */
@@ -63,6 +72,7 @@ typedef struct Thread {
 
     /* Waitable thread object for Windows drivers' inline KeGetCurrentThread. */
     NT_KEVENT       nt_dispatcher;
+    void           *win32_thread;   /* registered Win32 subsystem's per-thread object */
 
     /* Identity */
     uint64_t        tid;            /* Thread ID (unique, monotonically increasing) */
@@ -70,6 +80,7 @@ typedef struct Thread {
 
     /* Execution state */
     ThreadState     state;
+    bool            hard_errors_disabled;
     ThreadContext   context;        /* Saved register context */
 
     /* Stack */
@@ -129,7 +140,8 @@ typedef struct Thread {
     uint32_t        nt_apc_disable;
     bool            nt_apc_in_progress, nt_apc_exiting, nt_apc_wait;
     void           *nt_cm_callback; /* registry filter currently running on this thread */
-    void           *nt_attach;      /* innermost KeStackAttachProcess state, if any */
+    NtAttachState  *nt_attach;      /* innermost KeStackAttachProcess state, if any */
+    NtAttachState   nt_legacy_attach;
     void           *nt_attached_proc; /* the attached user address space (NULL for System) */
     uint8_t        *fpu;            /* XSAVE (or FXSAVE) area: a page (xstate.h) */
     uint64_t        gs_base;        /* user GS (the TEB): MSR_KERNEL_GS_BASE while in the kernel */
@@ -249,7 +261,7 @@ void sched_thread_start(void);
  * Returns a pointer to the new Thread, or NULL on OOM.
  * The thread is placed in the READY state immediately.
  */
-typedef void (*ThreadEntry)(void *arg);
+typedef void (NOVA_KERNEL_CALLBACK *ThreadEntry)(void *arg);
 Thread *sched_create_thread(const char *name, ThreadEntry entry,
                             void *arg, uint8_t priority);
 /* Same, with a kernel stack of @stack_size bytes (rounded up to pages). */

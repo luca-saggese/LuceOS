@@ -243,9 +243,11 @@ typedef struct _EPROCESS {
 
     /* User-mode data (in the process's VA space) */
     PEB       *Peb;                  /* Virtual address in process VA space */
+    void      *Win32Process;         /* registered Win32 subsystem's per-process object */
 
     /* Security */
     void      *Token;                /* Primary token (ETOKEN pointer) */
+    UINT8      Protection;           /* PS_PROTECTION.Level */
 
     /* Exit status */
     NTSTATUS   ExitStatus;

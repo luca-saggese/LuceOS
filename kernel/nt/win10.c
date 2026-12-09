@@ -15,7 +15,6 @@
  *               initiator and requestor processes, a driver's full path
  *   Po          the system wake source (NovaOS's sleep has none to report);
  *               the power framework (PoFx: runtime idle) is po.c's
- *   Ps          a process's ID
  */
 #include "nt.h"
 #include "ntapi.h"
@@ -211,9 +210,3 @@ NT_API NTSTATUS nt_IoUnregisterPlugPlayNotificationEx(void *handle) { return nt_
  * source: NovaOS does not sleep */
 NT_API void nt_PoSetSystemWake(NT_IRP *irp) { (void)irp; }
 NT_API UINT8 nt_PoGetSystemWake(NT_IRP *irp) { (void)irp; return 0; }
-
-/* -----------------------------------------------------------------------
- * Ps
- * ----------------------------------------------------------------------- */
-/* (a PEPROCESS NovaOS hands a driver is its process record) */
-NT_API void *nt_PsGetProcessId(UmProcess *p) { return p ? (void *)(uintptr_t)p->pid : NULL; }

@@ -99,6 +99,17 @@ void      NtDrvBootOptions(void);
  * (no such service or file), STATUS_INVALID_IMAGE_FORMAT,
  * STATUS_PROCEDURE_NOT_FOUND (an import NovaOS lacks: logged by name), or
  * what DriverEntry returned */
+void      NtHardErrorInit(void);
+bool      NtPsReferenceThreadHandle(void *handle, void **object);
+bool      NtPsHardErrorSession(const void *target, UINT32 *session);
+bool      NtZwEventObjectRef(void *object, bool add);
+NT_STATUS NtZwReferenceEventHandle(void *handle, UINT32 access, void *type, void **object);
+bool      NtZwSectionObjectRef(void *object, bool add);
+NT_STATUS NtZwReferenceSectionHandle(void *handle, UINT32 access, void *type, void **object);
+struct UmObject;
+struct UmProcess;
+struct UmProcess *NtPsPinProcessObject(void *object);
+NT_STATUS NtZwReferenceProcessHandle(void *handle, struct UmObject **object, bool *system);
 NTSTATUS  NtDrvLoad(const char *service);
 NTSTATUS  NtDrvLoadQuiet(const char *service);     /* (no event 7000 when it fails) */
 /* Call its DriverUnload and unmap it (later, when the last file open on

@@ -29,6 +29,7 @@
 #include "../nt/nt.h"
 
 NT_API NT_STATUS nt_ZwAllocateLocallyUniqueId(UINT64 *luid);
+NT_API NT_STATUS nt_ZwQuerySystemInformation(UINT32 cls, void *info, UINT32 len, UINT32 *ret_len);
 
 #define ST_SUCCESS                0x00000000u
 #define ST_USER_APC               0x000000C0u
@@ -73,16 +74,9 @@ static UINT32 cpus(void)
 static UINT64 sysinfo_basic(UINT64 buf, UINT32 len, UINT64 ret)
 {
     UINT8 b[64];                                  /* SYSTEM_BASIC_INFORMATION (x64) */
-    memset(b, 0, sizeof(b));
-    UINT32 n = cpus(), pages = (UINT32)pmm_ram_pages();   /* the machine's RAM */
-    UINT32 v32[] = { 0, 156250, 4096, pages, 1, pages, 65536 };
-    memcpy(b, v32, sizeof(v32));                  /* Reserved .. AllocationGranularity */
-    UINT64 lo = 0x10000, hi = UINT64_C(0x7FFFFFFEFFFF), mask = n >= 64 ? ~0ULL : (1ULL << n) - 1;
-    memcpy(b + 0x20, &lo, 8);
-    memcpy(b + 0x28, &hi, 8);
-    memcpy(b + 0x30, &mask, 8);
-    b[0x38] = (UINT8)n;                           /* NumberOfProcessors */
-    UINT32 size = 0x40;
+    UINT32 size;
+    NT_STATUS status = nt_ZwQuerySystemInformation(0, b, sizeof(b), &size);
+    if (status != NT_STATUS_SUCCESS) return (UINT32)status;
     if (!put(ret, &size, 4)) return ST_ACCESS_VIOLATION;
     if (len < size) return ST_INFO_LENGTH_MISMATCH;
     return put(buf, b, size) ? ST_SUCCESS : ST_ACCESS_VIOLATION;

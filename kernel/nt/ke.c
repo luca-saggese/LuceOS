@@ -26,6 +26,7 @@
 #include "../ke/scheduler.h"
 #include "../ke/smp.h"
 #include "../ke/spinlock.h"
+#include "../ke/waitq.h"
 #include "../arch/x86_64/apic.h"
 #include "../arch/x86_64/cpu.h"
 #include "../lib/string.h"
@@ -262,6 +263,16 @@ NT_API void nt_KeReleaseInStackQueuedSpinLockFromDpcLevel(NT_KLOCK_QUEUE_HANDLE 
 static void list_lock(NT_KSPIN_LOCK *l, IrqState *s) { *s = irq_save(); lock_word(l); }
 static void list_unlock(NT_KSPIN_LOCK *l, IrqState s) { unlock_word(l); irq_restore(s); }
 
+NT_API INT64 nt_ExInterlockedAddLargeInteger(INT64 *addend, INT64 increment, NT_KSPIN_LOCK *lock)
+{
+    IrqState s;
+    list_lock(lock, &s);
+    INT64 previous = *addend;
+    *addend = (INT64)((UINT64)previous + (UINT64)increment);
+    list_unlock(lock, s);
+    return previous;
+}
+
 NT_API NT_LIST_ENTRY *nt_ExInterlockedInsertHeadList(NT_LIST_ENTRY *head, NT_LIST_ENTRY *e, NT_KSPIN_LOCK *l)
 {
     IrqState s;
@@ -305,11 +316,22 @@ NT_API NT_LIST_ENTRY *nt_ExInterlockedRemoveHeadList(NT_LIST_ENTRY *head, NT_KSP
 /* -----------------------------------------------------------------------
  * Waiting: events, semaphores, timers
  * ----------------------------------------------------------------------- */
+typedef struct Waiter Waiter;
+
 typedef struct {
-    NT_LIST_ENTRY    link;              /* in the object's WaitListHead (first: the list's entries are these) */
-    Thread          *thread;
-    volatile UINT32  done;              /* the object was given to this waiter */
-} Waiter;
+    NT_LIST_ENTRY link;
+    Waiter *waiter;
+} WaitLink;
+
+struct Waiter {
+    Thread *thread;
+    void **objects;
+    WaitLink *links;
+    UINT32 count;
+    bool wait_all;
+    NTSTATUS status;
+    volatile UINT32 done;
+};
 
 static KSpinLock g_disp = KSPINLOCK_INIT;
 
@@ -340,45 +362,59 @@ void NtKeInitializeThreadDispatcher(NT_KEVENT *dispatcher)
 /* KMUTANT.OwnerThread: past the dispatcher header and MutantListEntry */
 static void **mutant_owner(NT_DISPATCHER_HEADER *h) { return (void **)((UINT8 *)h + 0x28); }
 
-/* Take the object for the calling thread if it is available (g_disp held) */
-static bool take(NT_DISPATCHER_HEADER *h)
+/* Test or consume availability for the waiting thread with g_disp held. */
+static bool available(NT_DISPATCHER_HEADER *h, Thread *thread)
 {
-    if (h->Type == NT_MutantObject) {                /* 1 free, <= 0 held (the negative recursion) */
-        void **owner = mutant_owner(h);
-        void *me = (void *)sched_current();
-        if (h->SignalState == 1) { h->SignalState = 0; *owner = me; return true; }
-        if (h->SignalState <= 0 && *owner == me) { h->SignalState--; return true; }   /* recursion */
-        return false;
-    }
-    if (h->SignalState <= 0) return false;
-    if (h->Type == NT_SynchronizationEvent || h->Type == NT_TimerSynchronizationObject) h->SignalState = 0;
-    else if (h->Type == NT_SemaphoreObject) h->SignalState--;
-    return true;
+    return h->SignalState > 0 || (h->Type == NT_MutantObject && *mutant_owner(h) == thread);
 }
 
-/* Give the signalled object to its waiters, first come first served
- * (g_disp held) */
-static void satisfy(NT_DISPATCHER_HEADER *h)
+static void consume(NT_DISPATCHER_HEADER *h, Thread *thread)
 {
-    if (!h->WaitListHead.Flink) list_init(&h->WaitListHead);   /* (a header a driver zeroed itself) */
     if (h->Type == NT_MutantObject) {
-        /* Ownership passes to the woken waiter, not to whoever released it,
-         * so take() cannot run in the releaser's context: hand it over here. */
-        while (h->WaitListHead.Flink != &h->WaitListHead && h->SignalState == 1) {
-            Waiter *w = (Waiter *)h->WaitListHead.Flink;
-            list_remove(&w->link);
-            h->SignalState = 0;
-            *mutant_owner(h) = w->thread;
-            __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
-            sched_unblock(w->thread);
-        }
-        return;
+        h->SignalState--;
+        *mutant_owner(h) = thread;
+    } else if (h->Type == NT_SynchronizationEvent || h->Type == NT_TimerSynchronizationObject) h->SignalState = 0;
+    else if (h->Type == NT_SemaphoreObject) h->SignalState--;
+}
+
+static NTSTATUS test_wait(Waiter *w, UINT32 index)
+{
+    if (!w->wait_all) {
+        NT_DISPATCHER_HEADER *h = w->objects[index];
+        if (!available(h, w->thread)) return NT_STATUS_TIMEOUT;
+        consume(h, w->thread);
+        return NT_STATUS_WAIT_0 + (NTSTATUS)index;
     }
-    while (h->WaitListHead.Flink != &h->WaitListHead && take(h)) {
-        Waiter *w = (Waiter *)h->WaitListHead.Flink;
-        list_remove(&w->link);
+    for (UINT32 i = 0; i < w->count; i++)
+        if (!available(w->objects[i], w->thread)) return NT_STATUS_TIMEOUT;
+    for (UINT32 i = 0; i < w->count; i++) consume(w->objects[i], w->thread);
+    return NT_STATUS_WAIT_0;
+}
+
+static void unlink_wait(Waiter *w)
+{
+    for (UINT32 i = 0; i < w->count; i++) list_remove(&w->links[i].link);
+}
+
+/* Complete only waits that can acquire every required object now. */
+static void satisfy(NT_DISPATCHER_HEADER *h, int increment)
+{
+    NT_LIST_ENTRY *head = &h->WaitListHead;
+    if (!head->Flink) list_init(head);
+    NT_LIST_ENTRY *entry = head->Flink;
+    while (entry != head && h->SignalState > 0) {
+        WaitLink *link = (WaitLink *)entry;
+        Waiter *w = link->waiter;
+        entry = entry->Flink;
+        NTSTATUS status = test_wait(w, (UINT32)(link - w->links));
+        if (status == NT_STATUS_TIMEOUT) continue;
+
+        unlink_wait(w);
+        /* WaitAny may link twice to this object, invalidating the saved next. */
+        if (entry != head && entry->Flink == entry) entry = head->Flink;
+        w->status = status;
         __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
-        sched_unblock(w->thread);
+        sched_unblock_boost(w->thread, increment);
     }
 }
 
@@ -394,38 +430,58 @@ static UINT64 deadline(const INT64 *timeout)
     return (UINT64)t <= now ? 0 : sched_tsc_after((UINT64)t - now);
 }
 
-static NTSTATUS wait_one(NT_DISPATCHER_HEADER *h, const INT64 *timeout)
+static NTSTATUS wait_dispatcher(UINT32 count, void **objects, int type, const INT64 *timeout)
 {
+    if (!count || count > 64 || (type != NT_WaitAny && type != NT_WaitAll)) return NT_STATUS_INVALID_PARAMETER;
+    if (type == NT_WaitAll)
+        for (UINT32 i = 1; i < count; i++)
+            for (UINT32 j = 0; j < i; j++)
+                if (objects[i] == objects[j]) return NT_STATUS_INVALID_PARAMETER;
+
+    WaitLink links[count];
+    Waiter w = { .thread = sched_current(), .objects = objects, .links = links,
+                 .count = count, .wait_all = type == NT_WaitAll };
     UINT64 until = deadline(timeout);
     NtApcDeliver();
     IrqState s = spin_lock_irqsave(&g_disp);
-    if (!h->WaitListHead.Flink) list_init(&h->WaitListHead);
-    if (take(h)) { spin_unlock_irqrestore(&g_disp, s); return NT_STATUS_SUCCESS; }
+    for (UINT32 i = 0; i < (w.wait_all ? 1u : count); i++) {
+        NTSTATUS status = test_wait(&w, i);
+        if (status != NT_STATUS_TIMEOUT) { spin_unlock_irqrestore(&g_disp, s); return status; }
+    }
     if (!until) { spin_unlock_irqrestore(&g_disp, s); return NT_STATUS_TIMEOUT; }
     if (KeIrql() >= DISPATCH_LEVEL) {
         spin_unlock_irqrestore(&g_disp, s);
         kprintf("[NT] IRQL_NOT_LESS_OR_EQUAL: a wait at IRQL %u\n", KeIrql());
         return NT_STATUS_TIMEOUT;
     }
-    Waiter w = { { NULL, NULL }, sched_current(), 0 };
-    NT_LIST_ENTRY *last = h->WaitListHead.Blink;
-    w.link.Flink = &h->WaitListHead;
-    w.link.Blink = last;
-    last->Flink = &w.link;
-    h->WaitListHead.Blink = &w.link;
+    for (UINT32 i = 0; i < count; i++) {
+        NT_DISPATCHER_HEADER *h = objects[i];
+        NT_LIST_ENTRY *head = &h->WaitListHead;
+        if (!head->Flink) list_init(head);
+        links[i].waiter = &w;
+        links[i].link.Flink = head;
+        links[i].link.Blink = head->Blink;
+        head->Blink->Flink = &links[i].link;
+        head->Blink = &links[i].link;
+    }
     spin_unlock_irqrestore(&g_disp, s);
     for (;;) {
         sched_sleep_until_tsc_nt(&w.done, until);
         NtApcDeliver();
         s = spin_lock_irqsave(&g_disp);
-        if (w.done) { spin_unlock_irqrestore(&g_disp, s); return NT_STATUS_SUCCESS; }
+        if (w.done) { spin_unlock_irqrestore(&g_disp, s); return w.status; }
         if (until != UINT64_MAX && rdtsc() >= until) {
-            list_remove(&w.link);
+            unlink_wait(&w);
             spin_unlock_irqrestore(&g_disp, s);
             return NT_STATUS_TIMEOUT;
         }
         spin_unlock_irqrestore(&g_disp, s);             /* (woken early: wait on) */
     }
+}
+
+static NTSTATUS wait_one(void *object, const INT64 *timeout)
+{
+    return wait_dispatcher(1, &object, NT_WaitAny, timeout);
 }
 
 NT_API NT_STATUS nt_KeWaitForSingleObject(void *obj, int reason, char mode, UINT8 alertable, const INT64 *timeout)
@@ -470,17 +526,34 @@ NT_API int nt_KeSetEvent(NT_KEVENT *ev, int increment, UINT8 wait)
     IrqState s = spin_lock_irqsave(&g_disp);
     int prev = ev->Header.SignalState;
     ev->Header.SignalState = 1;
-    satisfy(&ev->Header);
+    satisfy(&ev->Header, BOOST_NONE);
     spin_unlock_irqrestore(&g_disp, s);
     return prev;
 }
 
 NT_API int nt_KeResetEvent(NT_KEVENT *ev)
 {
-    return __atomic_exchange_n(&ev->Header.SignalState, 0, __ATOMIC_ACQ_REL);
+    IrqState s = spin_lock_irqsave(&g_disp);
+    int previous = __atomic_exchange_n(&ev->Header.SignalState, 0, __ATOMIC_ACQ_REL);
+    spin_unlock_irqrestore(&g_disp, s);
+    return previous;
 }
 
-NT_API void nt_KeClearEvent(NT_KEVENT *ev) { __atomic_store_n(&ev->Header.SignalState, 0, __ATOMIC_RELEASE); }
+NT_API int nt_KePulseEvent(NT_KEVENT *ev, int increment, UINT8 wait)
+{
+    (void)wait;  /* As with KeSetEvent, the dispatcher does not defer the IRQL restore. */
+    IrqState s = spin_lock_irqsave(&g_disp);
+    int previous = ev->Header.SignalState;
+    if (!previous) {
+        ev->Header.SignalState = 1;
+        satisfy(&ev->Header, increment);
+    }
+    ev->Header.SignalState = 0;
+    spin_unlock_irqrestore(&g_disp, s);
+    return previous;
+}
+
+NT_API void nt_KeClearEvent(NT_KEVENT *ev) { (void)nt_KeResetEvent(ev); }
 NT_API int nt_KeReadStateEvent(NT_KEVENT *ev) { return __atomic_load_n(&ev->Header.SignalState, __ATOMIC_ACQUIRE); }
 
 NT_API void nt_KeInitializeSemaphore(NT_KSEMAPHORE *sem, int count, int limit)
@@ -501,7 +574,7 @@ NT_API int nt_KeReleaseSemaphore(NT_KSEMAPHORE *sem, int increment, int adjustme
         return prev;
     }
     sem->Header.SignalState = prev + adjustment;
-    satisfy(&sem->Header);
+    satisfy(&sem->Header, BOOST_NONE);
     spin_unlock_irqrestore(&g_disp, s);
     return prev;
 }
@@ -590,7 +663,7 @@ void KiTimerTick(UINT64 tick)
         if (t->DueTime > tick) continue;
         timer_unlink(t);
         t->Header.SignalState = 1;
-        satisfy(&t->Header);
+        satisfy(&t->Header, BOOST_NONE);
         if (t->Period) {                             /* periodic: armed again */
             t->DueTime = tick + (t->Period + 9) / 10;
             NT_LIST_ENTRY *last = g_timers.Blink;
@@ -656,6 +729,21 @@ NT_API UINT8 nt_ExTryToAcquireFastMutex(NT_FAST_MUTEX *m)
 NT_API void nt_ExAcquireFastMutexUnsafe(NT_FAST_MUTEX *m) { fm_acquire(m); }
 NT_API void nt_ExReleaseFastMutexUnsafe(NT_FAST_MUTEX *m) { fm_release(m); }
 
+NT_API void nt_KeEnterCriticalRegion(void);
+NT_API void nt_KeLeaveCriticalRegion(void);
+
+NT_API void nt_ExEnterCriticalRegionAndAcquireFastMutexUnsafe(NT_FAST_MUTEX *m)
+{
+    nt_KeEnterCriticalRegion();
+    fm_acquire(m);
+}
+
+NT_API void nt_ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(NT_FAST_MUTEX *m)
+{
+    fm_release(m);
+    nt_KeLeaveCriticalRegion();
+}
+
 /* Windows 8 and later use fast mutex semantics for guarded mutexes. */
 NT_API void nt_KeInitializeGuardedMutex(NT_FAST_MUTEX *m)
 {
@@ -666,6 +754,141 @@ NT_API void nt_KeInitializeGuardedMutex(NT_FAST_MUTEX *m)
 
 NT_API void nt_KeAcquireGuardedMutex(NT_FAST_MUTEX *m) { nt_ExAcquireFastMutex(m); }
 NT_API void nt_KeReleaseGuardedMutex(NT_FAST_MUTEX *m) { nt_ExReleaseFastMutex(m); }
+
+/* -----------------------------------------------------------------------
+ * Executive push locks and rundown protection. Both objects are one
+ * pointer-sized word, allocated and often zeroed inline by the driver.
+ * Keep waiters off that word so the uncontended encoding remains usable
+ * by the native driver's inline operations.
+ * ----------------------------------------------------------------------- */
+enum {
+    PUSH_LOCKED = 1, PUSH_SHARE = 16,
+    RUNDOWN_ACTIVE = 1, RUNDOWN_REF = 2,
+    EXEC_WAIT_BUCKETS = 64,
+};
+enum PushReleaseMode { PUSH_EXCLUSIVE, PUSH_SHARED, PUSH_EITHER };
+
+static WaitQueue exec_waiters[EXEC_WAIT_BUCKETS];
+
+static WaitQueue *exec_waitq(const UINT64 *word)
+{
+    uintptr_t slot = (uintptr_t)word / sizeof(*word);
+    return &exec_waiters[(slot ^ (slot >> 6)) % EXEC_WAIT_BUCKETS];
+}
+
+static bool push_try(UINT64 *lock, bool shared)
+{
+    UINT64 value = __atomic_load_n(lock, __ATOMIC_RELAXED);
+    for (;;) {
+        if (value && (!shared || value < PUSH_SHARE || value > UINT64_MAX - PUSH_SHARE))
+            return false;
+        UINT64 held = shared ? (value + PUSH_SHARE) | PUSH_LOCKED : PUSH_LOCKED;
+        if (__atomic_compare_exchange_n(lock, &value, held, true,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return true;
+    }
+}
+
+static void push_acquire(UINT64 *lock, bool shared)
+{
+    WaitQueue *q = exec_waitq(lock);
+    for (;;) {
+        UINT32 generation = waitq_gen(q);
+        if (push_try(lock, shared)) return;
+        /* An inline unlock outside the exported DDIs does not wake the queue. */
+        waitq_wait(q, generation, 1);
+    }
+}
+
+static void push_release(UINT64 *lock, enum PushReleaseMode mode)
+{
+    UINT64 value = __atomic_load_n(lock, __ATOMIC_RELAXED), remaining;
+    do {
+        if (!value || (mode == PUSH_EXCLUSIVE && value != PUSH_LOCKED) ||
+            (mode == PUSH_SHARED && value < PUSH_SHARE)) return;
+        remaining = value < 2 * PUSH_SHARE ? 0 : value - PUSH_SHARE;
+    } while (!__atomic_compare_exchange_n(lock, &value, remaining, true,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    if (!remaining) waitq_wake(exec_waitq(lock));
+}
+
+NT_API void nt_ExAcquirePushLockExclusiveEx(UINT64 *lock, UINT32 flags)
+{
+    (void)flags;
+    push_acquire(lock, false);
+}
+
+NT_API void nt_ExAcquirePushLockSharedEx(UINT64 *lock, UINT32 flags)
+{
+    (void)flags;
+    push_acquire(lock, true);
+}
+
+NT_API UINT8 nt_ExTryAcquirePushLockExclusiveEx(UINT64 *lock, UINT32 flags)
+{
+    (void)flags;
+    return push_try(lock, false);
+}
+
+NT_API UINT8 nt_ExTryAcquirePushLockSharedEx(UINT64 *lock, UINT32 flags)
+{
+    (void)flags;
+    return push_try(lock, true);
+}
+
+NT_API void nt_ExReleasePushLockExclusiveEx(UINT64 *lock, UINT32 flags)
+{
+    (void)flags;
+    push_release(lock, PUSH_EXCLUSIVE);
+}
+
+NT_API void nt_ExReleasePushLockSharedEx(UINT64 *lock, UINT32 flags)
+{
+    (void)flags;
+    push_release(lock, PUSH_SHARED);
+}
+
+NT_API void nt_ExReleasePushLockEx(UINT64 *lock, UINT32 flags)
+{
+    (void)flags;
+    push_release(lock, PUSH_EITHER);
+}
+
+NT_API void nt_ExInitializeRundownProtection(UINT64 *ref)
+{
+    __atomic_store_n(ref, 0, __ATOMIC_RELAXED);
+}
+
+NT_API UINT8 nt_ExAcquireRundownProtection(UINT64 *ref)
+{
+    UINT64 value = __atomic_load_n(ref, __ATOMIC_RELAXED);
+    do {
+        if ((value & RUNDOWN_ACTIVE) || value > UINT64_MAX - RUNDOWN_REF) return 0;
+    } while (!__atomic_compare_exchange_n(ref, &value, value + RUNDOWN_REF, true,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    return 1;
+}
+
+NT_API void nt_ExReleaseRundownProtection(UINT64 *ref)
+{
+    UINT64 value = __atomic_load_n(ref, __ATOMIC_RELAXED);
+    do {
+        if (value < RUNDOWN_REF) return;
+    } while (!__atomic_compare_exchange_n(ref, &value, value - RUNDOWN_REF, true,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    if (value == (RUNDOWN_REF | RUNDOWN_ACTIVE)) waitq_wake(exec_waitq(ref));
+}
+
+NT_API void nt_ExWaitForRundownProtectionRelease(UINT64 *ref)
+{
+    __atomic_fetch_or(ref, RUNDOWN_ACTIVE, __ATOMIC_ACQ_REL);
+    WaitQueue *q = exec_waitq(ref);
+    for (;;) {
+        UINT32 generation = waitq_gen(q);
+        if (__atomic_load_n(ref, __ATOMIC_ACQUIRE) == RUNDOWN_ACTIVE) return;
+        waitq_wait(q, generation, 1);
+    }
+}
 
 /* -----------------------------------------------------------------------
  * Time and processors
@@ -790,7 +1013,7 @@ NT_API void nt_KeBugCheck(UINT32 code) { nt_KeBugCheckEx(code, 0, 0, 0, 0); }
  * ----------------------------------------------------------------------- */
 
 /* KMUTEX / KMUTANT: a recursive mutex.  Acquire is through
- * KeWaitForSingleObject (wait_one, which take() handles for a mutant);
+ * KeWaitForSingleObject or KeWaitForMultipleObjects;
  * release gives it back, and satisfy() hands ownership to a waiter. */
 NT_API void nt_KeInitializeMutex(NT_KMUTEX *m, UINT32 level)
 {
@@ -815,58 +1038,10 @@ NT_API int nt_KeReleaseMutex(NT_KMUTEX *m, UINT8 wait)
     }
     if (++m->Header.SignalState == 1) {              /* fully released: free, then a waiter may take it */
         m->OwnerThread = NULL;
-        satisfy(&m->Header);
+        satisfy(&m->Header, BOOST_NONE);
     }
     spin_unlock_irqrestore(&g_disp, s);
     return prev;
-}
-
-/* Is @h available to the calling thread, without taking it (g_disp held) */
-static bool peek(NT_DISPATCHER_HEADER *h)
-{
-    if (h->Type == NT_MutantObject) {
-        void *me = (void *)sched_current();
-        return h->SignalState == 1 || (h->SignalState <= 0 && *mutant_owner(h) == me);
-    }
-    return h->SignalState > 0;
-}
-
-/* KeWaitForMultipleObjects: WaitAny returns WAIT_OBJECT_0 + the index
- * taken; WaitAll takes them all once every one is available.  NovaOS
- * polls under the dispatcher lock with a short sleep between tries rather
- * than chaining a wait block onto every object, which a driver cannot
- * tell apart from the outside. */
-static NT_STATUS wait_many(UINT32 count, void **objs, int type, const INT64 *timeout)
-{
-    if (count == 0 || count > 64) return NT_STATUS_INVALID_PARAMETER;
-    UINT64 until = deadline(timeout);
-    for (;;) {
-        NtApcDeliver();
-        IrqState s = spin_lock_irqsave(&g_disp);
-        if (type == NT_WaitAny) {
-            for (UINT32 i = 0; i < count; i++) {
-                NT_DISPATCHER_HEADER *h = objs[i];
-                if (peek(h) && take(h)) { spin_unlock_irqrestore(&g_disp, s); return NT_STATUS_WAIT_0 + (NT_STATUS)i; }
-            }
-        } else {                                     /* WaitAll */
-            bool all = true;
-            for (UINT32 i = 0; i < count && all; i++) all = peek(objs[i]);
-            if (all) {
-                for (UINT32 i = 0; i < count; i++) take(objs[i]);
-                spin_unlock_irqrestore(&g_disp, s);
-                return NT_STATUS_WAIT_0;
-            }
-        }
-        spin_unlock_irqrestore(&g_disp, s);
-        if (!until) return NT_STATUS_TIMEOUT;
-        if (KeIrql() >= DISPATCH_LEVEL) {
-            kprintf("[NT] IRQL_NOT_LESS_OR_EQUAL: KeWaitForMultipleObjects at IRQL %u\n", KeIrql());
-            return NT_STATUS_TIMEOUT;
-        }
-        if (until != UINT64_MAX && rdtsc() >= until) return NT_STATUS_TIMEOUT;
-        UINT64 slice = sched_tsc_after(10000);       /* poll about every 1 ms */
-        sched_sleep_until_tsc_nt(NULL, until != UINT64_MAX && until < slice ? until : slice);
-    }
 }
 
 NT_API NT_STATUS nt_KeWaitForMultipleObjects(UINT32 count, void **objs, int type, int reason, char mode,
@@ -881,7 +1056,7 @@ NT_API NT_STATUS nt_KeWaitForMultipleObjects(UINT32 count, void **objs, int type
         NtDriverTracePoint(trace, "timeout-100ns", timeout ? (UINT64)*timeout : UINT64_MAX);
         NtDriverTracePoint(trace, "has-timeout", timeout != NULL);
     }
-    NT_STATUS status = wait_many(count, objs, type, timeout);
+    NT_STATUS status = wait_dispatcher(count, objs, type, timeout);
     NtDriverTraceEnd(trace, status);
     return status;
 }

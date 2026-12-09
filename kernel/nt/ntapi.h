@@ -60,3 +60,5 @@ NT_API NT_STATUS nt_IoGetDeviceProperty(NT_DEVICE_OBJECT *pdo, int prop, UINT32 
 NT_API void      nt_IoDisconnectInterrupt(void *obj);
 NT_API UINT8     nt_KeAcquireInterruptSpinLock(void *obj);
 NT_API void      nt_KeReleaseInterruptSpinLock(void *obj, UINT8 old);
+NT_API INT64     nt_KeQueryPerformanceCounter(INT64 *freq);
+NT_API UINT32    nt_PsGetCurrentProcessSessionId(void);

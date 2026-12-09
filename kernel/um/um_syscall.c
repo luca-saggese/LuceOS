@@ -574,6 +574,27 @@ static UmObject *handle_object(UmProcess *p, UINT64 hv, UmObType type, bool limi
 UmObject *um_handle_object(UmProcess *p, UINT64 hv, UmObType type) { return handle_object(p, hv, type, false); }
 UmObject *um_handle_object_limited(UmProcess *p, UINT64 hv, UmObType type) { return handle_object(p, hv, type, true); }
 
+NTSTATUS um_reference_process_handle(UmProcess *p, UINT64 value, UINT32 access, bool check_access, UmObject **out)
+{
+    *out = NULL;
+    um_lock_shared(&p->lock);
+    int i = slot_lock(p, value);
+    UmHandle *h = i < 0 ? NULL : handle(p, value);
+    NTSTATUS status = STATUS_INVALID_HANDLE;
+    if (h) {
+        status = STATUS_OBJECT_TYPE_MISMATCH;
+        if (h->kind == H_OBJECT && h->obj->type == UO_PROCESS) {
+            UINT32 granted = h->access;
+            if (!h->access_known) um_map_access(UO_PROCESS, 0x10000000u, &granted);  /* GENERIC_ALL */
+            status = check_access && (access & ~granted) ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+            if (NT_SUCCESS(status)) *out = um_ob_ref(h->obj);
+        }
+    }
+    if (i >= 0) slot_unlock(p, i);
+    um_unlock_shared(&p->lock);
+    return status;
+}
+
 static UmObject *handle_object(UmProcess *p, UINT64 hv, UmObType type, bool limited_ok)
 {
     UmObject *o = NULL;
@@ -3058,6 +3079,11 @@ UINT32 UmPowerInformation(UINT32 level, void *target, UINT32 cap, bool user)
         UINT64 t = level == 14 ? SleepLastWakeTime() : SleepLastSleepTime();
         if (cap < sizeof(t)) return ST_BUFFER_TOO_SMALL;
         return power_reply(target, &t, sizeof(t), user);
+    }
+    case 66: {                                      /* PlatformInformation: POWER_PLATFORM_INFORMATION */
+        UINT8 aoac = SleepSupported() && !AcpiSleepSupported();
+        if (cap < sizeof(aoac)) return ST_BUFFER_TOO_SMALL;
+        return power_reply(target, &aoac, sizeof(aoac), user);
     }
     case 5: break;
     default: return ST_NOT_IMPLEMENTED;

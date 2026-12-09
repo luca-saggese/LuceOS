@@ -274,6 +274,10 @@ typedef struct {
     bool   dll;
 } UmModule;
 
+typedef struct {
+    UINT64 peb32;               /* its 32-bit process environment block */
+} UmWow64Process;
+
 struct UmProcess {
     UINT32      pid;
     UINT32      parent_pid;     /* the process that started it (0: the system) */
@@ -282,6 +286,10 @@ struct UmProcess {
     bool        wow;            /* a 32-bit (x86) program: compatibility mode, SysWOW64 DLLs */
     bool        dep_off;        /* data pages run as code: a 32-bit program not marked NX-compatible (UmDepFault) */
     UmLayout    lay;            /* where its system areas and allocations go */
+    UINT8       protection;     /* PS_PROTECTION.Level; current process creation uses ProtectedTypeNone */
+    UmWow64Process wow_process;
+    char        nt_image_name[16];          /* short image name exposed to NT kernel drivers */
+    void       *win32_process;  /* registered Win32 subsystem's per-process object */
     char        name[32];
     char        image_path[RAMFS_PATH_MAX];   /* its program's path when it started ("C:\Apps\x.exe"; ProcessImageFileName) */
     UINT64      pml4;           /* physical address of the page table */
@@ -509,6 +517,7 @@ UINT64     um_handle_new_object(UmProcess *p, UmObject *o);   /* takes a referen
 UINT64     um_handle_new_object_access(UmProcess *p, UmObject *o, bool known, UINT32 granted);
 bool       um_handle_granted(UmProcess *p, UINT64 hv, UINT32 *granted);   /* false: the handle's rights are not recorded (all) */
 void       um_handles_full(UmProcess *p);  /* @p's handle table is full: say once in the log what holds it */
+NTSTATUS   um_reference_process_handle(UmProcess *p, UINT64 handle, UINT32 access, bool check_access, UmObject **out);
 UmObject  *um_handle_object(UmProcess *p, UINT64 h, UmObType type);   /* referenced; NULL if bad */
 /* ... also from a handle with only SYNCHRONIZE and the limited query right
  * to a process or thread of a higher integrity level (waiting, exit codes) */
