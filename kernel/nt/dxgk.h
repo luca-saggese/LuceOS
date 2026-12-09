@@ -61,13 +61,13 @@ struct DXGKARGCB_GETHANDLEDATA;
 #define STATUS_GRAPHICS_MODE_NOT_PINNED                    ((NT_STATUS)0x401E0307)   /* (informational: succeeded) */
 #define STATUS_GRAPHICS_DATASET_IS_EMPTY                    ((NT_STATUS)0x401E034B)
 #define STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET         ((NT_STATUS)0x401E034C)
-#define STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE        ((NT_STATUS)0xC01E0302)
-#define STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET        ((NT_STATUS)0xC01E0303)
-#define STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN     ((NT_STATUS)0xC01E030B)
-#define STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY              ((NT_STATUS)0xC01E0304)
+#define STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE        ((NT_STATUS)0xC01E0304)
+#define STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET        ((NT_STATUS)0xC01E0305)
+#define STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN     ((NT_STATUS)0xC01E0323)
+#define STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY              ((NT_STATUS)0xC01E0300)
 #define STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY                ((NT_STATUS)0xC01E0327)
 #define STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET             ((NT_STATUS)0xC01E0314)
-#define STATUS_GRAPHICS_INVALID_FREQUENCY                   ((NT_STATUS)0xC01E030E)
+#define STATUS_GRAPHICS_INVALID_FREQUENCY                   ((NT_STATUS)0xC01E030A)
 #define STATUS_MONITOR_NO_DESCRIPTOR                        ((NT_STATUS)0xC01D0001)
 
 /* -----------------------------------------------------------------------
@@ -951,6 +951,23 @@ typedef struct {
     unsigned int PrivateDriverData, RangeId;
 } DXGKARG_RELEASESWIZZLINGRANGE;
 
+enum { DXGK_DESCRIBE_CHECK_DISPLAY_MODE = 1 };
+typedef struct {
+    void *hAllocation;
+    unsigned int Width, Height;
+    int Format;
+    struct {
+        unsigned int NumSamples, NumQualityLevels;
+    } MultisampleMethod;
+    D3DDDI_RATIONAL RefreshRate;
+    unsigned int PrivateDriverFormatAttribute, Flags;
+    int Rotation;
+} DXGKARG_DESCRIBEALLOCATION;
+
+_Static_assert(sizeof(DXGKARG_DESCRIBEALLOCATION) == 48 &&
+               __builtin_offsetof(DXGKARG_DESCRIBEALLOCATION, RefreshRate) == 28 &&
+               __builtin_offsetof(DXGKARG_DESCRIBEALLOCATION, Flags) == 40, "describe allocation DDI layout");
+
 _Static_assert(sizeof(DXGKARG_ACQUIRESWIZZLINGRANGE) == 40 &&
                __builtin_offsetof(DXGKARG_ACQUIRESWIZZLINGRANGE, RangeSize) == 24 &&
                sizeof(DXGKARG_RELEASESWIZZLINGRANGE) == 16, "swizzling DDI layouts");
@@ -997,7 +1014,7 @@ typedef struct {
     DXGK_DDI(NT_STATUS, DxgkDdiCreateDevice, void *adapter, DXGKARG_CREATEDEVICE *);
     DXGK_DDI(NT_STATUS, DxgkDdiCreateAllocation, void *adapter, DXGKARG_CREATEALLOCATION *);
     DXGK_DDI(NT_STATUS, DxgkDdiDestroyAllocation, void *adapter, const DXGKARG_DESTROYALLOCATION *);
-    void *DxgkDdiDescribeAllocation;
+    DXGK_DDI(NT_STATUS, DxgkDdiDescribeAllocation, void *adapter, DXGKARG_DESCRIBEALLOCATION *);
     DXGK_DDI(NT_STATUS, DxgkDdiGetStandardAllocationDriverData, void *adapter, DXGKARG_STANDARD_PRIMARY *);
     DXGK_DDI(NT_STATUS, DxgkDdiAcquireSwizzlingRange, void *adapter, DXGKARG_ACQUIRESWIZZLINGRANGE *);
     DXGK_DDI(NT_STATUS, DxgkDdiReleaseSwizzlingRange, void *adapter, const DXGKARG_RELEASESWIZZLINGRANGE *);

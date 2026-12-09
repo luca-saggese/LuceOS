@@ -15,6 +15,8 @@ void DxgkLegacyPrimaryDestroy(const DRIVER_INITIALIZATION_DATA *ddi, void *ctx, 
 NT_STATUS DxgkLegacyPrimaryMap(const DRIVER_INITIALIZATION_DATA *ddi, void *ctx, const char *service,
                                DxgkLegacyMemory *mem, const NT_CM_RESOURCE_LIST *resources,
                                DxgkLegacyPrimary *primary);
+NT_STATUS DxgkLegacyPrimaryDescribe(const DRIVER_INITIALIZATION_DATA *ddi, void *ctx, const char *service,
+                                   const DxgkLegacyPrimary *primary);
 NT_STATUS DxgkLegacyPrimaryUnmap(const DRIVER_INITIALIZATION_DATA *ddi, void *ctx, const char *service,
                                  DxgkLegacyMemory *mem, DxgkLegacyPrimary *primary);
 void *DxgkLegacyPrimaryHandle(const DxgkLegacyPrimary *primary);

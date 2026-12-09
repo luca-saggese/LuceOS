@@ -1400,6 +1400,11 @@ static bool commit_legacy(DxgkAdapter *a, VidPn *v)
                                                    &v->src[0]->s[0], &(*target)->t[0]);
     if (!p) return false;
     DxgkLegacyPrimary *old = a->primary;
+    if (ddi->DxgkDdiDescribeAllocation &&
+        !NT_SUCCESS_(DxgkLegacyPrimaryDescribe(ddi, a->ctx, service, p))) {
+        DxgkLegacyPrimaryDestroy(ddi, a->ctx, service, &a->legacy_mem, p);
+        return false;
+    }
     NT_STATUS st = DxgkLegacyPrimaryMap(ddi, a->ctx, service, &a->legacy_mem, a->xlat, p);
     bool remap_old = st == NT_STATUS_DEVICE_BUSY && old;
     if (remap_old) {
