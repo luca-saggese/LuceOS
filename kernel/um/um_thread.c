@@ -1967,6 +1967,10 @@ UINT32 um_unmap_section_object(UmProcess *p, UINT64 address)
     um_lock_excl(&p->lock);
     UmRegion *r = um_region_find(p, address);
     if (!r || !r->section) { um_unlock_excl(&p->lock); return ST_NOT_MAPPED_VIEW; }
+    if (!um_secure_vm_allows(p, r->base, r->size, 0)) {
+        um_unlock_excl(&p->lock);
+        return STATUS_ACCESS_DENIED;
+    }
     UmObject *o = r->section;
     um_unmap_frames(p, r->base, r->size / PAGE_SIZE);
     um_decommit(p, r->base, r->size);                       /* a write-copy view's own pages */
@@ -1987,6 +1991,7 @@ static UINT64 sys_flush_view(UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a4)
 
 void um_release_views(UmProcess *p)
 {
+    um_release_secure_vm(p);
     for (int i = 0; i < p->nregions; i++) {
         UmObject *o = p->regions[i].section;
         if (!o) continue;

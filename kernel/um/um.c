@@ -406,6 +406,7 @@ static UINT64 pte_flags(UINT32 protect)
 {
     UINT64 f = PTE_PRESENT | PTE_USER;
     UINT32 p = protect & 0xFF;
+    if (p == 0x01 /* PAGE_NOACCESS */) f &= ~PTE_USER;
     if (p & (0x04 | 0x08 | 0x40 | 0x80)) f |= PTE_WRITE;        /* RW, WC, XRW, XWC */
     if (!(p & (0x10 | 0x20 | 0x40 | 0x80))) f |= PTE_NX;        /* not executable */
     return f;
@@ -563,7 +564,7 @@ static bool share_privatize(UmProcess *p, UINT64 va, pte_t *e)
     PADDR f = pmm_alloc_page();
     if (!f) return false;
     memcpy(um_frame_ptr(f), um_frame_ptr(*e & PTE_ADDR_MASK), PAGE_SIZE);
-    *e = f | (*e & ~(PTE_ADDR_MASK | PTE_SHARED));
+    *e = f | (*e & ~(PTE_ADDR_MASK | PTE_SHARED | PTE_PAT_4K));
     if (is_current(p)) invlpg(va);
     p->commit++;
     __atomic_add_fetch(&p->pages, 1, __ATOMIC_RELAXED);
@@ -590,7 +591,7 @@ bool um_commit(UmProcess *p, UINT64 va, UINT64 size, UINT32 protect)
         if (*e & PTE_PRESENT) {                         /* re-commit: new protection */
             UINT64 nf = guard ? (f & ~PTE_USER) | PTE_GUARD : f;
             if (*e & PTE_IMAGE) nf &= ~PTE_WRITE;      /* (read-only: shared) */
-            *e = (*e & (PTE_ADDR_MASK | PTE_SHARED | PTE_IMAGE)) | nf;
+            *e = (*e & (PTE_ADDR_MASK | PTE_SHARED | PTE_IMAGE | PTE_PAT_4K)) | nf;
             if (is_current(p)) invlpg(a);
             changed = true;
             continue;
@@ -600,6 +601,34 @@ bool um_commit(UmProcess *p, UINT64 va, UINT64 size, UINT32 protect)
     }
     if (changed) smp_tlb_flush(p->pml4);
     return ok;
+}
+
+/* A private VAD commit may overlap committed pages. Prepare every page
+ * table first so an allocation failure does not alter the previous
+ * commitment or its protection. Caller holds the process lock. */
+bool um_commit_private_vm(UmProcess *p, UINT64 va, UINT64 size, UINT32 protect, UINT64 limit)
+{
+    const UINT64 end = va + size;
+    UINT64 charge = 0;
+    for (UINT64 a = va; a < end; a += PAGE_SIZE) {
+        const pte_t *entry = walk(p->pml4, a, false);
+        if (!entry || !(*entry & (PTE_PRESENT | PTE_LAZY))) charge++;
+    }
+    if (charge && (p->commit > limit || charge > limit - p->commit)) return false;
+    for (UINT64 a = va; a < end; ) {
+        if (!walk(p->pml4, a, true)) return false;
+        /* One leaf table describes 2 MiB of VA. */
+        const UINT64 next = (a & ~(UINT64)(HUGE_PAGE_SIZE - 1)) + HUGE_PAGE_SIZE;
+        a = next;
+    }
+    const UINT64 lazy = PTE_LAZY | (pte_flags(protect) & ~PTE_PRESENT) |
+                        (protect & 0x100u /* PAGE_GUARD */ ? PTE_GUARD : 0);
+    for (UINT64 a = va; a < end; a += PAGE_SIZE) {
+        pte_t *entry = walk(p->pml4, a, false);
+        if (!(*entry & (PTE_PRESENT | PTE_LAZY))) *entry = lazy;
+    }
+    p->commit += charge;
+    return true;
 }
 
 /* Back the lazily committed page at @e (another thread may race us: the
@@ -620,6 +649,29 @@ static bool back_page(UmProcess *p, pte_t *e)
     }
     __atomic_add_fetch(&p->pages, 1, __ATOMIC_RELAXED);
     return true;
+}
+
+/* NovaOS has no working-set eviction. Locking makes each lazy page
+ * resident now; unlocking leaves it resident until the process decommits
+ * it. Validate the entire interval before faulting any pages in. */
+UINT32 um_resident_vm_locked(UmProcess *p, UINT64 *address, UINT64 *bytes, bool lock)
+{
+    UINT64 va = *address, size = *bytes;
+    const UINT64 user_top = p->wow ? UINT64_C(0x80000000) : UINT64_C(0x7FFFFFFF0000);
+    if (!size || va >= user_top || size > user_top - va) return STATUS_INVALID_PARAMETER;
+    UINT64 end = (va + size + PAGE_SIZE - 1) & ~(UINT64)(PAGE_SIZE - 1);
+    va &= ~(UINT64)(PAGE_SIZE - 1);
+    for (UINT64 current = va; current < end; current += PAGE_SIZE)
+        if (!um_is_committed(p, current)) return STATUS_MEMORY_NOT_ALLOCATED;
+    if (lock) {
+        for (UINT64 current = va; current < end; current += PAGE_SIZE) {
+            pte_t *entry = walk(p->pml4, current, false);
+            if (!entry || !back_page(p, entry)) return STATUS_NO_MEMORY;
+        }
+    }
+    *address = va;
+    *bytes = end - va;
+    return STATUS_SUCCESS;
 }
 
 bool UmDemandFault(UINT64 va)
@@ -794,7 +846,7 @@ bool um_map_frames(UmProcess *p, UINT64 va, const PADDR *f, UINT64 n, UINT32 pro
     for (UINT64 i = 0; i < n; i++) {
         pte_t *e = walk(p->pml4, va + i * PAGE_SIZE, true);
         if (!e) { um_unmap_frames(p, va, i); return false; }
-        *e = f[i] | flags;
+        *e = f[i] | flags | (paging_frame_is_wc(f[i]) ? PTE_PAT_4K : 0);
     }
     return true;
 }
@@ -825,9 +877,35 @@ UINT32 um_page_protect(UmProcess *p, UINT64 va)
     pte_t *e = walk(p->pml4, va, false);
     if (!e || !(*e & (PTE_PRESENT | PTE_LAZY))) return 0;
     pte_t v = *e;
+    if (!(v & (PTE_USER | PTE_GUARD))) return 0x01;    /* PAGE_NOACCESS */
     bool w = v & PTE_WRITE, x = !(v & (PTE_NX | PTE_DEP_EXEC));
     UINT32 prot = x ? (w ? 0x40 : 0x20) : (w ? 0x04 : 0x02);
     return prot | ((v & PTE_GUARD) ? 0x100 : 0);
+}
+
+/* Find the end of one homogeneous VM run. Skip a whole range when
+ * an absent parent proves that none of its pages has been committed. */
+UINT64 um_vm_run_end(UmProcess *p, UINT64 va, UINT64 limit, UINT32 protect)
+{
+    while (va < limit) {
+        const pte_t *table = PT(p->pml4);
+        UINT64 advance = PAGE_SIZE;
+        static const int shifts[] = {39, 30, 21};
+        for (size_t i = 0; i < sizeof(shifts) / sizeof(shifts[0]); i++) {
+            UINT64 entry = table[(va >> shifts[i]) & 511];
+            if (!(entry & PTE_PRESENT)) {
+                if (protect) return va;
+                UINT64 span = UINT64_C(1) << shifts[i];
+                advance = span - (va & (span - 1));
+                break;
+            }
+            table = PT(entry);
+        }
+        if (advance == PAGE_SIZE && um_page_protect(p, va) != protect) return va;
+        if (advance >= limit - va) return limit;
+        va += advance;
+    }
+    return limit;
 }
 
 bool um_is_guard(UmProcess *p, UINT64 va)
@@ -1087,6 +1165,7 @@ UmRegion *um_region_add(UmProcess *p, UINT64 base, UINT64 size, UINT32 protect, 
     r->image = image;
     r->placeholder = false;
     r->gui_slot = 0;
+    r->dynamic_vm = false;
     r->section = NULL;
     return r;
 }

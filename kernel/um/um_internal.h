@@ -257,6 +257,7 @@ typedef struct {
     bool   image;               /* part of a loaded module */
     bool   placeholder;         /* MEM_RESERVE_PLACEHOLDER: reserved, to be split and replaced by a view or memory */
     UINT16 gui_slot;            /* one-based GUI bitmap owner slot, zero for other reservations */
+    bool   dynamic_vm;          /* reservation created through the public virtual-memory APIs */
     struct UmObject *section;   /* a view of this section (referenced), or NULL */
 } UmRegion;
 
@@ -308,6 +309,7 @@ struct UmProcess {
     bool        handles_many_told, handles_full_told;   /* the log said what its handles are (um_syscall.c) */
     volatile UINT8 hbusy[UM_MAX_HANDLES];   /* a slot's own lock, for object handles (see um_syscall.c) */
     UmRegion   *regions;        /* [UM_MAX_REGIONS], allocated with the process */
+    struct UmSecureRange *secure_ranges;
     int         nregions;
     UmModule    modules[UM_MAX_MODULES];
     int         nmodules;
@@ -386,11 +388,33 @@ UmRegion  *um_region_add(UmProcess *p, UINT64 base, UINT64 size, UINT32 protect,
 UmRegion  *um_region_find(UmProcess *p, UINT64 va);
 void       um_region_remove(UmProcess *p, UmRegion *r);
 bool       um_commit(UmProcess *p, UINT64 va, UINT64 size, UINT32 protect);
+bool       um_commit_private_vm(UmProcess *p, UINT64 va, UINT64 size, UINT32 protect, UINT64 limit);
 bool       um_map_image_page(UmProcess *p, UINT64 va, const void *content, UINT32 protect);
 bool       um_is_guard(UmProcess *p, UINT64 va);            /* a PAGE_GUARD page */
 void       um_decommit(UmProcess *p, UINT64 va, UINT64 size);
 bool       um_is_committed(UmProcess *p, UINT64 va);
 UINT32     um_page_protect(UmProcess *p, UINT64 va);       /* PAGE_* now, 0 if not committed */
+typedef struct {
+    UINT64 base, allocation_base;
+    UINT32 allocation_protect;
+    UINT16 partition, pad;
+    UINT64 size;
+    UINT32 state, protect, type, pad2;
+} UmMemoryBasicInfo;
+_Static_assert(sizeof(UmMemoryBasicInfo) == 48, "MEMORY_BASIC_INFORMATION x64");
+
+UINT32 um_allocate_vm_locked(UmProcess *p, UINT64 *base, UINT64 *size, UINT32 type, UINT32 prot,
+                             UINT64 lo, UINT64 hi, UINT64 align);
+UINT32 um_free_vm_locked(UmProcess *p, UINT64 *base, UINT64 *size, UINT32 type);
+UINT64 um_vm_run_end(UmProcess *p, UINT64 va, UINT64 limit, UINT32 protect);
+UINT32 um_query_vm_locked(UmProcess *p, UINT64 address, UmMemoryBasicInfo *out);
+UINT32 um_protect_vm_locked(UmProcess *p, UINT64 *base, UINT64 *size, UINT32 protect, UINT32 *old);
+UINT32 um_resident_vm_locked(UmProcess *p, UINT64 *base, UINT64 *size, bool lock);
+void *um_secure_vm(UmProcess *p, UINT64 base, UINT64 size, UINT32 protect);
+void um_unsecure_vm(UmProcess *p, void *token);
+void um_release_secure_vm(UmProcess *p);
+bool um_secure_vm_allows(UmProcess *p, UINT64 base, UINT64 size, UINT32 protect);
+
 bool       um_section_view_write_allowed(const UmRegion *r);
 bool       um_section_view_protect_allowed(const UmRegion *r, UINT32 protect);
 /* Shared sections: frames the section owns, mapped into processes */

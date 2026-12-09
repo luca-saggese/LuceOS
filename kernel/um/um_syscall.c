@@ -2125,11 +2125,40 @@ static UINT64 sys_alloc_vm_ex(UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a4)
     return r;
 }
 
-/* Reserve and/or commit at *@a2 (0: anywhere in [lo, hi) at @align), *@a4 bytes */
 static UINT64 alloc_vm(UmProcess *p, UINT64 a2, UINT64 a4, UINT32 type, UINT32 prot, UINT64 lo, UINT64 hi, UINT64 align)
 {
     UINT64 base, size;
     if (!get_u64(a2, &base) || !get_u64(a4, &size)) return UM_STATUS_ACCESS_VIOLATION;
+    UINT32 st = um_allocate_vm_locked(p, &base, &size, type, prot, lo, hi, align);
+    if (!st && (!put_u64(a2, base) || !put_u64(a4, size))) return UM_STATUS_ACCESS_VIOLATION;
+    return st;
+}
+
+static UINT64 vm_find_top_down(UmProcess *p, UINT64 size, UINT64 lo, UINT64 hi, UINT64 align)
+{
+    if (align < 0x10000) align = 0x10000;
+    while (lo < hi && size <= hi - lo) {
+        UINT64 base = (hi - size) & ~(align - 1);
+        if (base < lo) break;
+        UINT64 next = hi;
+        for (int i = 0; i < p->nregions; i++) {
+            const UmRegion *r = &p->regions[i];
+            if (r->base < base + size && base < r->base + r->size && r->base < next)
+                next = r->base;
+        }
+        if (next == hi) return base;
+        hi = next;
+    }
+    return 0;
+}
+
+/* Reserve and/or commit at *address (0: anywhere in [lo, hi) at align). */
+UINT32 um_allocate_vm_locked(UmProcess *p, UINT64 *address, UINT64 *bytes, UINT32 type, UINT32 prot,
+                             UINT64 lo, UINT64 hi, UINT64 align)
+{
+    UINT64 base = *address, size = *bytes;
+    if (size > hi || base > hi || size > UINT64_MAX - base - (PAGE_SIZE - 1))
+        return ST_INVALID_PARAMETER;
     if (type == 0x80000 || type == 0x1000000) {                 /* MEM_RESET / MEM_RESET_UNDO: contents kept */
         if (!base || !size || !um_region_find(p, base)) return ST_INVALID_PARAMETER;
         return ST_SUCCESS;
@@ -2143,59 +2172,51 @@ static UINT64 alloc_vm(UmProcess *p, UINT64 a2, UINT64 a4, UINT32 type, UINT32 p
         UmRegion *r = um_region_find(p, base);
         if (!r || !r->placeholder || base != r->base || ((size + 0xFFF) & ~0xFFFULL) != r->size)
             return ST_INVALID_PARAMETER;
-        r->placeholder = false;
-        r->protect = prot;
         size = r->size;
-        if (type & MEM_COMMIT) {
-            if (p->commit + size / PAGE_SIZE > PROC_MEM_LIMIT_PAGES || !um_commit(p, base, size, prot)) {
-                um_decommit(p, base, size);
-                r->placeholder = true;
-                return ST_NO_MEMORY;
-            }
-        }
-        put_u64(a2, base);
-        put_u64(a4, size);
+        if ((type & MEM_COMMIT) && !um_commit_private_vm(p, base, size, prot, PROC_MEM_LIMIT_PAGES))
+            return ST_NO_MEMORY;
+        r->placeholder = false;
+        r->dynamic_vm = true;
+        r->protect = prot;
+        *address = base;
+        *bytes = size;
         return ST_SUCCESS;
     }
     if (!base) type |= MEM_RESERVE;                             /* committing at no address reserves too */
     UINT64 end = (base + size + 0xFFF) & ~0xFFFULL;
 
     if (type & MEM_RESERVE) {
+        if (base && base < 0x10000) return ST_CONFLICTING_ADDRESSES;
         base &= ~0xFFFFULL;
         size = (end - base + 0xFFF) & ~0xFFFULL;
         if (!base) {
-            base = um_find_free_aligned(p, size, lo, hi, align);
+            base = type & 0x100000u /* MEM_TOP_DOWN */ ? vm_find_top_down(p, size, lo, hi, align) :
+                                                       um_find_free_aligned(p, size, lo, hi, align);
             if (!base) return ST_NO_MEMORY;
-        } else if (!um_is_free(p, base, size)) {
+        } else if (base > hi || size > hi - base || !um_is_free(p, base, size)) {
             return ST_CONFLICTING_ADDRESSES;
         }
         UmRegion *nr = um_region_add(p, base, size, prot, false);
         if (!nr) return ST_NO_MEMORY;
         nr->placeholder = (type & MEM_RESERVE_PLACEHOLDER) != 0;
+        nr->dynamic_vm = true;
     } else {
         base &= ~0xFFFULL;
         size = end - base;
         UmRegion *r = um_region_find(p, base);
         if (!r || base + size > r->base + r->size || r->image) return ST_MEMORY_NOT_ALLOCATED;
         if (r->section) {                       /* a view of a SEC_RESERVE section: its pages are always there */
-            put_u64(a2, base);
-            put_u64(a4, size);
+            *address = base;
+            *bytes = size;
             return ST_SUCCESS;
         }
     }
-    if (type & MEM_COMMIT) {
-        if (p->commit + size / PAGE_SIZE > PROC_MEM_LIMIT_PAGES) {
-            if (type & MEM_RESERVE) um_region_remove(p, um_region_find(p, base));
-            return ST_NO_MEMORY;
-        }
-        if (!um_commit(p, base, size, prot)) {
-            um_decommit(p, base, size);
-            if (type & MEM_RESERVE) um_region_remove(p, um_region_find(p, base));
-            return ST_NO_MEMORY;
-        }
+    if ((type & MEM_COMMIT) && !um_commit_private_vm(p, base, size, prot, PROC_MEM_LIMIT_PAGES)) {
+        if (type & MEM_RESERVE) um_region_remove(p, um_region_find(p, base));
+        return ST_NO_MEMORY;
     }
-    put_u64(a2, base);
-    put_u64(a4, size);
+    *address = base;
+    *bytes = size;
     return ST_SUCCESS;
 }
 
@@ -2204,12 +2225,23 @@ static UINT64 sys_free_vm_locked(UmProcess *p, UINT64 a2, UINT64 a3, UINT64 a4)
 {
     UINT64 base, size;
     if (!get_u64(a2, &base) || !get_u64(a3, &size)) return UM_STATUS_ACCESS_VIOLATION;
+    UINT32 st = um_free_vm_locked(p, &base, &size, (UINT32)a4);
+    if (!st && (!put_u64(a2, base) || !put_u64(a3, size))) return UM_STATUS_ACCESS_VIOLATION;
+    return st;
+}
+
+UINT32 um_free_vm_locked(UmProcess *p, UINT64 *address, UINT64 *bytes, UINT32 type)
+{
+    UINT64 base = *address, size = *bytes;
+    if (type != MEM_RELEASE && type != MEM_DECOMMIT && type != (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER))
+        return ST_INVALID_PARAMETER;
     UmRegion *r = um_region_find(p, base);
     if (!r || r->image) return ST_MEMORY_NOT_ALLOCATED;
     if (r->section) return 0xC000001Bu;                     /* STATUS_UNABLE_TO_DELETE_SECTION: a mapped view */
-    if ((a4 & MEM_RELEASE) && (a4 & MEM_PRESERVE_PLACEHOLDER)) {
+    if (type == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
         /* Split a placeholder: [base, base + size) becomes one of its own,
          * the rest another */
+        if (size > r->size) return ST_INVALID_PARAMETER;
         size = (size + 0xFFF) & ~0xFFFULL;
         if (!r->placeholder || base != r->base || !size || size > r->size) return ST_INVALID_PARAMETER;
         if (size < r->size) {
@@ -2219,26 +2251,29 @@ static UINT64 sys_free_vm_locked(UmProcess *p, UINT64 a2, UINT64 a3, UINT64 a4)
             UmRegion *n = um_region_add(p, rest, rest_size, prot, false);
             if (!n) { um_region_find(p, base)->size += rest_size; return ST_NO_MEMORY; }
             n->placeholder = true;
+            n->dynamic_vm = true;
         }
-        put_u64(a2, base);
-        put_u64(a3, size);
+        *address = base;
+        *bytes = size;
         return ST_SUCCESS;
     }
-    if (a4 & MEM_RELEASE) {
+    if (type == MEM_RELEASE) {
         if (base != r->base || size) return ST_INVALID_PARAMETER;
         size = r->size;
+        if (!um_secure_vm_allows(p, base, size, 0)) return STATUS_ACCESS_DENIED;
         um_decommit(p, base, size);
         um_region_remove(p, r);
-    } else if (a4 & MEM_DECOMMIT) {
-        UINT64 end = (base + (size ? size : r->base + r->size - base) + 0xFFF) & ~0xFFFULL;
+    } else {
+        UINT64 available = r->base + r->size - base;
+        if (size > available || (!size && base != r->base)) return ST_INVALID_PARAMETER;
+        UINT64 end = (base + (size ? size : available) + 0xFFF) & ~0xFFFULL;
         base &= ~0xFFFULL;
         size = end - base;
+        if (!um_secure_vm_allows(p, base, size, 0)) return STATUS_ACCESS_DENIED;
         um_decommit(p, base, size);
-    } else {
-        return ST_INVALID_PARAMETER;
     }
-    put_u64(a2, base);
-    put_u64(a3, size);
+    *address = base;
+    *bytes = size;
     return ST_SUCCESS;
 }
 
@@ -2246,20 +2281,114 @@ static UINT64 sys_free_vm_locked(UmProcess *p, UINT64 a2, UINT64 a3, UINT64 a4)
 static UINT64 sys_protect_vm_locked(UmProcess *p, UINT64 a2, UINT64 a3, UINT64 a4)
 {
     UINT64 base, size, old_ptr = um_stack_arg(5);
-    if (!get_u64(a2, &base) || !get_u64(a3, &size) || !valid_protect((UINT32)a4)) return ST_INVALID_PARAMETER;
+    UINT32 old;
+    if (!get_u64(a2, &base) || !get_u64(a3, &size)) return UM_STATUS_ACCESS_VIOLATION;
+    UINT32 st = um_protect_vm_locked(p, &base, &size, (UINT32)a4, &old);
+    if (!st && (!put_u64(a2, base) || !put_u64(a3, size) ||
+                (old_ptr && !NT_SUCCESS(CopyToUser((void *)(uintptr_t)old_ptr, &old, sizeof(old))))))
+        return UM_STATUS_ACCESS_VIOLATION;
+    return st;
+}
+
+UINT32 um_protect_vm_locked(UmProcess *p, UINT64 *address, UINT64 *bytes, UINT32 protect, UINT32 *old)
+{
+    UINT64 base = *address, size = *bytes;
+    if (!size || base > UINT64_MAX - (PAGE_SIZE - 1) || size > UINT64_MAX - base - (PAGE_SIZE - 1))
+        return ST_INVALID_PARAMETER;
+    if (!valid_protect(protect)) return ST_INVALID_PAGE_PROTECTION;
     UINT64 end = (base + size + 0xFFF) & ~0xFFFULL;
     base &= ~0xFFFULL;
     UmRegion *r = um_region_find(p, base);
     if (!r || end > r->base + r->size) return ST_MEMORY_NOT_ALLOCATED;
-    if (!um_section_view_protect_allowed(r, (UINT32)a4)) return ST_INVALID_PAGE_PROTECTION;
+    if (!um_section_view_protect_allowed(r, protect)) return ST_INVALID_PAGE_PROTECTION;
+    if (!um_secure_vm_allows(p, base, end - base, protect)) return ST_INVALID_PAGE_PROTECTION;
     for (UINT64 a = base; a < end; a += PAGE_SIZE)
         if (!um_is_committed(p, a)) return ST_MEMORY_NOT_ALLOCATED;
-    UINT32 old = um_page_protect(p, base);                      /* the first page's, as Windows reports */
-    um_commit(p, base, end - base, (UINT32)a4);                 /* re-protect committed pages */
-    if (old_ptr) { UINT32 o = old; CopyToUser((void *)(uintptr_t)old_ptr, &o, 4); }
-    put_u64(a2, base);
-    put_u64(a3, end - base);
+    *old = um_page_protect(p, base);                      /* the first page's, as Windows reports */
+    if (!um_commit(p, base, end - base, protect)) return ST_NO_MEMORY;
+    *address = base;
+    *bytes = end - base;
     return ST_SUCCESS;
+}
+
+typedef struct UmSecureRange {
+    struct UmSecureRange *next;
+    UINT64 start, end;
+    UINT64 token;
+    bool write;
+} UmSecureRange;
+
+static UINT64 g_secure_token;
+
+static bool secure_protect_allows(UINT32 protect, bool write)
+{
+    if (!protect || (protect & 0x100)) return false;              /* PAGE_GUARD */
+    switch (protect & 0xff) {
+    case 0x02: case 0x20:                                         /* READONLY, EXECUTE_READ */
+        return !write;
+    case 0x04: case 0x08: case 0x40: case 0x80:                    /* READWRITE or WRITECOPY */
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool um_secure_vm_allows(UmProcess *p, UINT64 base, UINT64 size, UINT32 protect)
+{
+    for (UmSecureRange *r = p->secure_ranges; r; r = r->next)
+        if (base < r->end && r->start < base + size && !secure_protect_allows(protect, r->write))
+            return false;
+    return true;
+}
+
+void *um_secure_vm(UmProcess *p, UINT64 base, UINT64 size, UINT32 protect)
+{
+    UINT64 top = p->wow ? UINT64_C(0x80000000) : UINT64_C(0x7FFFFFFF0000);
+    if (!size || base < 0x10000 || base >= top || size > top - base ||
+        (protect != 0x02 && protect != 0x04))
+        return NULL;
+    UmSecureRange *range = kmalloc(sizeof(*range));
+    if (!range) return NULL;
+    UINT64 end = ALIGN_UP(base + size, PAGE_SIZE);
+    base = ALIGN_DOWN(base, PAGE_SIZE);
+    bool write = protect == 0x04;
+    um_lock_excl(&p->lock);
+    UmRegion *region = um_region_find(p, base);
+    /* Only these reservations follow the checked VM mutation paths.
+     * Thread stacks, loader images and GUI allocations have private teardown. */
+    bool valid = region && !region->image && !region->placeholder &&
+                 (region->dynamic_vm || region->section) && end <= region->base + region->size;
+    for (UINT64 va = base; valid && va < end; va += PAGE_SIZE)
+        valid = um_is_committed(p, va) && secure_protect_allows(um_page_protect(p, va), write);
+    UINT64 token = 0;
+    if (valid) {
+        token = __atomic_add_fetch(&g_secure_token, 1, __ATOMIC_RELAXED);
+        *range = (UmSecureRange){p->secure_ranges, base, end, token, write};
+        p->secure_ranges = range;
+    }
+    um_unlock_excl(&p->lock);
+    if (!valid) kfree(range);
+    return (void *)(uintptr_t)token;
+}
+
+void um_unsecure_vm(UmProcess *p, void *token)
+{
+    um_lock_excl(&p->lock);
+    UmSecureRange **link = &p->secure_ranges;
+    while (*link && (*link)->token != (UINT64)(uintptr_t)token) link = &(*link)->next;
+    UmSecureRange *range = *link;
+    if (range) *link = range->next;
+    um_unlock_excl(&p->lock);
+    kfree(range);
+}
+
+void um_release_secure_vm(UmProcess *p)
+{
+    while (p->secure_ranges) {
+        UmSecureRange *range = p->secure_ranges;
+        p->secure_ranges = range->next;
+        kfree(range);
+    }
 }
 
 /* NtQueryVirtualMemory(HANDLE, PVOID Address, MEMORY_INFORMATION_CLASS (0: basic),
@@ -2268,44 +2397,42 @@ static UINT64 sys_query_vm_locked(UmProcess *p, UINT64 a2, UINT64 a3, UINT64 a4)
 {
     UINT64 len = um_stack_arg(5), ret_ptr = um_stack_arg(6);
     if (a3 != 0) return ST_INVALID_INFO_CLASS;
-    if (len < 48) return ST_INFO_LENGTH_MISMATCH;
-    UINT64 top = p->wow ? UINT64_C(0x80000000) : UM_ALLOC_MAX + UINT64_C(0x2000000000);   /* end of user space */
-    if (a2 >= top) return ST_INVALID_PARAMETER;
-    struct {
-        UINT64 base, alloc_base;
-        UINT32 alloc_protect; UINT16 partition, pad;
-        UINT64 size;
-        UINT32 state, protect, type, pad2;
-    } mbi;
-    memset(&mbi, 0, sizeof(mbi));
-    UINT64 va = a2 & ~0xFFFULL;
-    mbi.base = va;
+    if (len < sizeof(UmMemoryBasicInfo)) return ST_INFO_LENGTH_MISMATCH;
+    UmMemoryBasicInfo mbi;
+    UINT32 st = um_query_vm_locked(p, a2, &mbi);
+    if (st) return st;
+    if (!NT_SUCCESS(CopyToUser((void *)(uintptr_t)a4, &mbi, sizeof(mbi))) ||
+        (ret_ptr && !put_u64(ret_ptr, sizeof(mbi)))) return UM_STATUS_ACCESS_VIOLATION;
+    return ST_SUCCESS;
+}
+
+UINT32 um_query_vm_locked(UmProcess *p, UINT64 address, UmMemoryBasicInfo *mbi)
+{
+    UINT64 top = p->wow ? UINT64_C(0x80000000) : UINT64_C(0x7FFFFFFF0000);   /* end of user space */
+    if (address >= top) return ST_INVALID_PARAMETER;
+    memset(mbi, 0, sizeof(*mbi));
+    UINT64 va = address & ~0xFFFULL;
+    mbi->base = va;
     UmRegion *r = um_region_find(p, va);
     if (!r) {
         /* free: up to the next region */
         UINT64 next = top;
         for (int i = 0; i < p->nregions; i++)
             if (p->regions[i].base > va && p->regions[i].base < next) next = p->regions[i].base;
-        mbi.size = next - va;
-        mbi.state = 0x10000;                                    /* MEM_FREE */
-        mbi.protect = 0x01;
+        mbi->size = next - va;
+        mbi->state = 0x10000;                                    /* MEM_FREE */
+        mbi->protect = 0x01;
     } else {
-        bool c = um_is_committed(p, va);
-        UINT64 end = va + PAGE_SIZE, lim = r->base + r->size;
-        /* a run of pages in the same state (bounded, so huge reservations stay cheap) */
-        UINT32 prot = c ? um_page_protect(p, va) : 0;
-        for (int k = 0; end < lim && k < 65536 && um_is_committed(p, end) == c &&
-                        (!c || um_page_protect(p, end) == prot); k++) end += PAGE_SIZE;
-        if (end < lim && um_is_committed(p, end) == c && (!c || um_page_protect(p, end) == prot)) end = lim;
-        mbi.alloc_base = r->base;
-        mbi.alloc_protect = r->image ? 0x80 : r->protect;       /* images: EXECUTE_WRITECOPY */
-        mbi.size = end - va;
-        mbi.state = c ? 0x1000 : 0x2000;                        /* MEM_COMMIT / MEM_RESERVE */
-        mbi.protect = c ? um_page_protect(p, va) : 0;
-        mbi.type = r->image ? 0x1000000 : r->section ? 0x40000 : 0x20000;   /* MEM_IMAGE / MEM_MAPPED / MEM_PRIVATE */
+        UINT32 prot = um_page_protect(p, va);
+        bool c = prot != 0;
+        UINT64 end = um_vm_run_end(p, va + PAGE_SIZE, r->base + r->size, prot);
+        mbi->allocation_base = r->base;
+        mbi->allocation_protect = r->image ? 0x80 : r->protect;       /* images: EXECUTE_WRITECOPY */
+        mbi->size = end - va;
+        mbi->state = c ? 0x1000 : 0x2000;                        /* MEM_COMMIT / MEM_RESERVE */
+        mbi->protect = c ? um_page_protect(p, va) : 0;
+        mbi->type = r->image ? 0x1000000 : r->section ? 0x40000 : 0x20000;   /* MEM_IMAGE / MEM_MAPPED / MEM_PRIVATE */
     }
-    if (!NT_SUCCESS(CopyToUser((void *)(uintptr_t)a4, &mbi, 48))) return UM_STATUS_ACCESS_VIOLATION;
-    if (ret_ptr) put_u64(ret_ptr, 48);
     return ST_SUCCESS;
 }
 
