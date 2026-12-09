@@ -25,7 +25,7 @@ void DesktopRestart(void);
  * drive C: and does it (NtShutdownSystem, ExitWindowsEx, SetSuspendState).
  * POWER_SLEEP waits until the machine is awake again and returns whether
  * it slept; the others return at once. */
-enum { POWER_NONE, POWER_SHUTDOWN, POWER_RESTART, POWER_SLEEP };
+enum { POWER_NONE, POWER_SHUTDOWN, POWER_RESTART, POWER_SLEEP, POWER_HALT };
 bool DesktopPowerRequest(int what);
 
 /* Switch the screen to @w x @h (a mode the display driver lists) and lay

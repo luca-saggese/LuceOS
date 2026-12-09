@@ -7,13 +7,161 @@
  */
 #include "nt.h"
 #include "../ke/printf.h"
+#include "../ke/bootsplash.h"
 #include "../lib/string.h"
 #include "../fs/ntfs_upcase.h"
 #include "../mm/vmm.h"
 #include "../arch/x86_64/apic.h"
+#include "../arch/x86_64/cpu.h"
 #include "../hal/pci.h"
+#include "../hal/fwcfg.h"
+#include "../hal/serial.h"
+#include "../ke/irql.h"
+#include "../ke/scheduler.h"
+#include "../wm/desktop.h"
 #include "../um/um.h"
+#include "../um/um_internal.h"
+#include "../se/se.h"
 #include "ntapi.h"
+#include "mbedtls/sha1.h"
+
+static bool debugger_prompt_enabled;
+static bool debugger_prompt_busy;
+NT_API char nt_ExGetPreviousMode(void);
+
+enum { HAL_DISPLAY_BIOS_INFORMATION = 9, HAL_DISPLAY_NO_BIOS = 2 };
+
+/* The boot protocol supplies an EFI framebuffer, with no executable x86
+ * video BIOS service. WDDM checks this before calling INT 10h. */
+static NT_API NTSTATUS hal_query_system_information(UINT32 kind, UINT32 bytes,
+                                                    void *information, UINT32 *written)
+{
+    if (written) *written = 0;
+    if (kind != HAL_DISPLAY_BIOS_INFORMATION) return NT_STATUS_NOT_SUPPORTED;
+    if (written) *written = sizeof(UINT32);
+    if (bytes < sizeof(UINT32)) return NT_STATUS_BUFFER_TOO_SMALL;
+    if (!information) return NT_STATUS_INVALID_PARAMETER;
+    *(UINT32 *)information = HAL_DISPLAY_NO_BIOS;
+    return NT_STATUS_SUCCESS;
+}
+
+static NT_API NTSTATUS hal_set_system_information(UINT32 kind, UINT32 bytes, void *information)
+{
+    (void)kind;
+    (void)bytes;
+    (void)information;
+    return NT_STATUS_NOT_SUPPORTED;
+}
+
+/* HAL_DISPATCH v4 x64. Keep the unprovided bus, DMA and firmware services
+ * absent until their HAL implementations can be wired to the table. */
+struct {
+    UINT32 version;
+    NTSTATUS (NT_API *query)(UINT32, UINT32, void *, UINT32 *);
+    NTSTATUS (NT_API *set)(UINT32, UINT32, void *);
+    void *other[18];
+} nt_HalDispatchTable = {
+    .version = 4,
+    .query = hal_query_system_information,
+    .set = hal_set_system_information,
+};
+
+_Static_assert(offsetof(__typeof__(nt_HalDispatchTable), query) == 8,
+               "HAL_DISPATCH x64 query offset");
+
+NT_API UINT8 nt_x86BiosCall(UINT32 vector, void *registers)
+{
+    (void)vector;
+    (void)registers;
+    return 0; /* HAL_DISPLAY_NO_BIOS */
+}
+
+NT_API NTSTATUS nt_InbvNotifyDisplayOwnershipChange(UINT8 acquire, const void *callback)
+{
+    /* EFI ownership can be relinquished. Taking it back from WDDM requires
+     * the boot-video handoff renderer and its framebuffer lease protocol. */
+    if (acquire) return NT_STATUS_NOT_IMPLEMENTED;
+    if (!callback) return NT_STATUS_INVALID_PARAMETER;
+    BootSplashStop();
+    kprintf_set_fb_enabled(false);
+    return NT_STATUS_SUCCESS;
+}
+
+void NtDbgConfigurePrompt(void)
+{
+    char value[2];
+    debugger_prompt_enabled = FwCfgFile("opt/novaos/serial-debug-prompt", value, sizeof(value)) == 1
+                           && value[0] == '1';
+}
+
+NT_API UINT32 nt_DbgPrompt(const char *prompt, char *response, UINT32 capacity)
+{
+    if (!debugger_prompt_enabled || !serial_ready() || !prompt || !response || !capacity || KeIrql() != PASSIVE_LEVEL)
+        return 0;
+    if (__atomic_exchange_n(&debugger_prompt_busy, true, __ATOMIC_ACQUIRE)) return 0;
+
+    size_t prompt_length = 0;
+    while (prompt_length < 512 && prompt[prompt_length]) ++prompt_length;
+    serial_write(prompt, prompt_length);
+    if (capacity > 512) capacity = 512;
+    UINT32 count = 0;
+    UINT64 deadline = sched_tsc_after(30ull * 10000000);
+    while (count < capacity && rdtsc() < deadline) {
+        int c = serial_try_getc();
+        if (c < 0) { sched_sleep_tick(); continue; }
+        if (c == '\r' || c == '\n') { response[count++] = '\n'; break; }
+        if (c == 8 || c == 127) {
+            if (count) { --count; serial_puts("\b \b"); }
+            continue;
+        }
+        response[count++] = (char)c;
+        serial_putc((char)c);
+    }
+    serial_puts("\n");
+    __atomic_store_n(&debugger_prompt_busy, false, __ATOMIC_RELEASE);
+    return count;
+}
+
+NT_API NTSTATUS nt_NtShutdownSystem(UINT32 action)
+{
+    if (action > 2) return STATUS_INVALID_PARAMETER;
+    if (KeIrql() != PASSIVE_LEVEL) return (NTSTATUS)0xC0000184;  /* STATUS_INVALID_DEVICE_STATE */
+    if (nt_ExGetPreviousMode() && !um_privilege_enabled(SE_SHUTDOWN_PRIVILEGE))
+        return (NTSTATUS)0xC0000061;  /* STATUS_PRIVILEGE_NOT_HELD */
+    int request = action == 0 ? POWER_HALT : action == 1 ? POWER_RESTART : POWER_SHUTDOWN;
+    DesktopPowerRequest(request);
+    return STATUS_SUCCESS;
+}
+
+static void guid_wire_order(NT_GUID *guid)
+{
+    guid->Data1 = __builtin_bswap32(guid->Data1);
+    guid->Data2 = __builtin_bswap16(guid->Data2);
+    guid->Data3 = __builtin_bswap16(guid->Data3);
+}
+
+NT_API NTSTATUS nt_RtlGenerateClass5Guid(const NT_GUID *ns, const void *name, UINT32 bytes, NT_GUID *out)
+{
+    if (!ns) return (NTSTATUS)0xC00000EF;                 /* STATUS_INVALID_PARAMETER_1 */
+    if (!out) return NT_STATUS_INVALID_PARAMETER_4;
+    if (!name && bytes) return (NTSTATUS)0xC00000F1;      /* STATUS_INVALID_PARAMETER_3 */
+    NT_GUID wire = *ns;
+    guid_wire_order(&wire);
+    UINT8 hash[20];
+    mbedtls_sha1_context sha;
+    mbedtls_sha1_init(&sha);
+    int error = mbedtls_sha1_starts(&sha);
+    if (!error) error = mbedtls_sha1_update(&sha, (const UINT8 *)&wire, sizeof(wire));
+    if (!error && bytes) error = mbedtls_sha1_update(&sha, name, bytes);
+    if (!error) error = mbedtls_sha1_finish(&sha, hash);
+    mbedtls_sha1_free(&sha);
+    if (error) return STATUS_UNSUCCESSFUL;
+    memcpy(out, hash, sizeof(*out));
+    guid_wire_order(out);
+    out->Data3 = (out->Data3 & 0x0fff) | 0x5000;
+    out->Data4[0] = (out->Data4[0] & 0x3f) | 0x80;
+    return STATUS_SUCCESS;
+}
 
 /* zw.c: the registry path (without "\Registry\") a Zw key handle names */
 bool NtZwKeyPath(void *handle, char *out, int cap);

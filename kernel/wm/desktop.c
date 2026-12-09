@@ -78,18 +78,22 @@ static void power_restart(void)
 
 void DesktopRestart(void) { power_restart(); }
 
-static void power_shutdown(void)
+static void power_stop(bool power_off)
 {
     kprintf("[SHELL] Shutting down\n");
     if (g_ready) power_screen("Shutting down");
     NetShutdown();                                  /* (a DHCPv6 Release to the server) */
     UmSaveAll();
-    AcpiPowerOff();
-    kprintf("[SHELL] The machine didn't power off\n");
+    if (power_off) {
+        AcpiPowerOff();
+        kprintf("[SHELL] The machine didn't power off\n");
+    }
     if (g_ready) power_screen("It's now safe to turn off your computer");
     cli();
     for (;;) hlt();
 }
+
+static void power_shutdown(void) { power_stop(true); }
 
 /* Sleep (S3): drive C: is saved first, in case the machine never wakes */
 static bool power_sleep(void)
@@ -119,7 +123,7 @@ bool DesktopPowerRequest(int what)
     if (!g_desktop_beat) {                        /* no desktop loop: do it here */
         DesktopLock();
         if (what == POWER_SLEEP) { bool ok = power_sleep(); DesktopUnlock(); return ok; }
-        if (what == POWER_RESTART) power_restart(); else power_shutdown();
+        if (what == POWER_RESTART) power_restart(); else power_stop(what != POWER_HALT);
     }
     UINT32 n = g_sleeps;
     __atomic_store_n(&g_power_req, what, __ATOMIC_RELEASE);
@@ -148,6 +152,7 @@ static void power_poll(void)
     int req = __atomic_exchange_n(&g_power_req, POWER_NONE, __ATOMIC_ACQ_REL);
     if (req == POWER_RESTART) power_restart();
     else if (req == POWER_SHUTDOWN) power_shutdown();
+    else if (req == POWER_HALT) power_stop(false);
     else if (req == POWER_SLEEP) {
         g_slept = power_sleep();
         __atomic_fetch_add(&g_sleeps, 1, __ATOMIC_RELEASE);

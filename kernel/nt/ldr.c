@@ -163,6 +163,7 @@ void CiCatalogDone(int i)
 void NtDrvInit(void)
 {
     g_ready = NT_SUCCESS(paging_prepare(DRV_BASE, DRV_SIZE));
+    NtDbgConfigurePrompt();
     NtIoInit();
     NtKeInit();
     NtIoWorkerInit();

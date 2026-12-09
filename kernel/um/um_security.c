@@ -638,6 +638,14 @@ bool um_privilege_held(UINT32 luid)
     return held;
 }
 
+bool um_privilege_enabled(UINT32 luid)
+{
+    UmObject *o = effective_token();
+    bool enabled = o && luid < 64 && (((const UmToken *)o->ptr)->privs_on >> luid & 1);
+    if (o) um_ob_unref(o);
+    return enabled;
+}
+
 UINT32 um_caller_rid(void)
 {
     UmObject *o = effective_token();

@@ -84,6 +84,7 @@ void      NtDxgkInit(void);
 void      NtDxgkForgetDriver(NT_DRIVER_OBJECT *obj);
 
 /* ldr.c */
+void      NtDbgConfigurePrompt(void);
 void      NtDrvInit(void);
 /* The loaded driver of service @service, or NULL */
 bool NtDrvTestSigning(void);
