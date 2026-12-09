@@ -823,6 +823,22 @@ static int wddm(void)
     check(D3DKMTCreateDevice(&cd) == 0 && cd.hDevice, "CreateDevice (DxgkDdiCreateDevice)");
     D3DKMT_HANDLE dev = cd.hDevice;
 
+    D3DKMT_HANDLE escape_ctx = context(dev);
+    UINT escape_value = 0x45534341;
+    D3DKMT_ESCAPE escape = {adapter, dev, D3DKMT_ESCAPE_DRIVERPRIVATE, 1, &escape_value,
+                            sizeof(escape_value), escape_ctx};
+    check(escape_ctx && !D3DKMTEscape(&escape) && escape_value == 0x45534352,
+          "driver-private escape translates device/context handles and copies back the result");
+    escape.hDevice = 0;
+    check(D3DKMTEscape(&escape) == ST_INVALID_PARAMETER, "escape rejects a context without its device");
+    escape.hDevice = dev;
+    escape.pPrivateDriverData = NULL;
+    check(D3DKMTEscape(&escape) == (LONG)0xC0000005, "escape rejects an unreadable private buffer");
+    if (escape_ctx) {
+        D3DKMT_DESTROYCONTEXT close_esc = {escape_ctx};
+        check(!D3DKMTDestroyContext(&close_esc), "destroy the escape test context");
+    }
+
     D3DKMT_HANDLE a1 = allocate(dev, 4097, &st);
     check(a1 != 0, "CreateAllocation2 (DxgkDdiCreateAllocation, DxgkDdiOpenAllocation)");
     check(usage(adapter) == 65536, "the driver sized it: one 64 KiB GPU page");

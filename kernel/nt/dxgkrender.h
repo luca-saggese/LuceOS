@@ -34,6 +34,8 @@ UINT32 DxgkRenderQueryPrivate(UINT64 luid, void *owner, void *input, void *outpu
 UINT32 DxgkRenderCreateDevice(UINT64 luid, void *owner);
 /* DxgkDdiDestroyDevice, after its allocations */
 void   DxgkRenderDestroyDevice(UINT64 luid, UINT32 dev);
+UINT32 DxgkRenderEscape(UINT64 luid, void *owner, UINT32 dev, UINT32 ctx,
+                        UINT32 flags, void *data, UINT32 *size);
 /* DxgkDdiCreateAllocation with the user-mode driver's @priv, placed in a
  * segment and opened on @dev; NTSTATUS, and *size (whole pages) and
  * *alloc on success */

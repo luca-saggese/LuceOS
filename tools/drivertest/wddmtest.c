@@ -231,6 +231,20 @@ static NT_API void wt_unload(void) { DbgPrint("wddmtest: unloaded\n"); }
 /* -----------------------------------------------------------------------
  * The adapter's description
  * ----------------------------------------------------------------------- */
+static NT_API NT_STATUS wt_escape(void *adapter, const DXGKARG_ESCAPE *request)
+{
+    const Device *device = request->hDevice;
+    const Context *context = request->hContext;
+    const Process *process = request->hKmdProcessHandle;
+    unsigned int *value = request->pPrivateDriverData;
+    if (!device || device->gpu != adapter || !context || context->gpu != adapter ||
+        !process || process->gpu != adapter || request->Flags != DXGK_ESCAPE_HARDWARE_ACCESS ||
+        request->PrivateDriverDataSize != sizeof(*value) || !value || *value != 0x45534341)
+        return NT_STATUS_INVALID_PARAMETER;
+    *value = 0x45534352;
+    return NT_STATUS_SUCCESS;
+}
+
 static NT_API NT_STATUS wt_query_adapter_info(void *adapter, const DXGKARG_QUERYADAPTERINFO *q)
 {
     (void)adapter;
@@ -826,6 +840,7 @@ NT_API NT_STATUS DriverEntry(NT_DRIVER_OBJECT *drv, NT_UNICODE_STRING *reg)
     init.DxgkDdiQueryChildStatus = wt_child_status;
     init.DxgkDdiUnload = wt_unload;
     init.DxgkDdiQueryAdapterInfo = wt_query_adapter_info;
+    init.DxgkDdiEscape = wt_escape;
     init.DxgkDdiCreateDevice = wt_create_device;
     init.DxgkDdiDestroyDevice = wt_destroy_device;
     init.DxgkDdiCreateAllocation = wt_create_allocation;

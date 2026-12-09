@@ -547,6 +547,20 @@ typedef struct {
 } DXGKARG_CREATEDEVICE;
 
 typedef struct {
+    void *hDevice;
+    unsigned int Flags;
+    void *pPrivateDriverData;
+    unsigned int PrivateDriverDataSize;
+    void *hContext;
+    void *hKmdProcessHandle;
+} DXGKARG_ESCAPE;
+
+enum { DXGK_ESCAPE_HARDWARE_ACCESS = 1u };
+_Static_assert(__builtin_offsetof(DXGKARG_ESCAPE, pPrivateDriverData) == 16 &&
+               __builtin_offsetof(DXGKARG_ESCAPE, hContext) == 32 && sizeof(DXGKARG_ESCAPE) == 48,
+               "DXGKARG_ESCAPE layout");
+
+typedef struct {
     unsigned int hAllocation;                     /* dxgkrnl's (D3DKMT_HANDLE): DxgkCbGetHandleData finds the driver's */
     void        *pPrivateDriverData;
     unsigned int PrivateDriverDataSize;
@@ -1025,7 +1039,8 @@ typedef struct {
     void *DxgkDdiSetPalette, *DxgkDdiSetPointerPosition, *DxgkDdiSetPointerShape;
     DXGK_DDI(NT_STATUS, DxgkDdiResetFromTimeout, void *adapter);
     DXGK_DDI(NT_STATUS, DxgkDdiRestartFromTimeout, void *adapter);
-    void *DxgkDdiEscape, *DxgkDdiCollectDbgInfo;
+    DXGK_DDI(NT_STATUS, DxgkDdiEscape, void *adapter, const DXGKARG_ESCAPE *);
+    void *DxgkDdiCollectDbgInfo;
     DXGK_DDI(NT_STATUS, DxgkDdiQueryCurrentFence, void *adapter, DXGKARG_QUERYCURRENTFENCE *);
     DXGK_DDI(NT_STATUS, DxgkDdiIsSupportedVidPn, void *adapter, DXGKARG_ISSUPPORTEDVIDPN *);
     void *DxgkDdiRecommendFunctionalVidPn;

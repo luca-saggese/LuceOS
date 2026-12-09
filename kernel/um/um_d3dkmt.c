@@ -107,6 +107,8 @@ typedef struct { UINT32 h; Luid luid; UINT32 sources, precise; } AdapterInfo;
 typedef struct { UINT32 n, pad; UINT64 adapters; } EnumAdapters2;
 typedef struct { Luid luid; UINT32 h; } OpenFromLuid;
 typedef struct { UINT32 h; Luid luid; UINT32 source; } OpenPrimary;
+typedef struct { UINT32 adapter, device, type, flags; UINT64 data; UINT32 size, context; } Escape;
+_Static_assert(sizeof(Escape) == 32 && offsetof(Escape, data) == 16, "D3DKMT_ESCAPE ABI");
 typedef struct { UINT32 h; } HandleOnly;
 typedef struct { UINT32 h, type; UINT64 data; UINT32 size, pad; } QueryAdapterInfo;
 typedef struct { UINT32 version; UINT16 name[260]; } UmdFileNameInfo;
@@ -220,6 +222,7 @@ enum {
     OP_SUBMIT_COMMAND, OP_SIGNAL_FROM_GPU2, OP_WAIT_FROM_GPU, OP_SHARE_OBJECTS, OP_QUERY_RESOURCE_INFO_FROM_NT,
     OP_OPEN_RESOURCE_FROM_NT, OP_OPEN_SYNC_FROM_NT2,
     OP_CREATE_CONTEXT, OP_RENDER_LEGACY, OP_LOCK_LEGACY, OP_UNLOCK_LEGACY, OP_CREATE_ALLOCATION_LEGACY, OP_OPEN_PRIMARY_ADAPTER,
+    OP_CREATE_ALLOCATION_NATIVE_LEGACY, OP_ESCAPE,
 };
 
 #define QAI_UMDRIVERPRIVATE 0
@@ -1410,6 +1413,37 @@ static bool out(UINT64 u, const void *k, UINT64 n) { return NT_SUCCESS(CopyToUse
         return st_;                                                             \
     } while (0)
 
+static UINT32 escape_driver(UmProcess *p, UINT64 args)
+{
+    Escape a;
+    if (!in(&a, args, sizeof(a))) return ST_ACCESS_VIOLATION;
+    if (a.type != 0) return ST_NOT_SUPPORTED; /* D3DKMT_ESCAPE_DRIVERPRIVATE */
+    if (a.size > USER_MAX_BOUNCE || (a.context && !a.device)) return ST_INVALID_PARAM;
+    void *data = a.size ? kmalloc(a.size) : NULL;
+    if (a.size && !data) return ST_NO_MEMORY;
+    UINT32 st = ST_ACCESS_VIOLATION;
+    if (a.size && (!in(data, a.data, a.size) ||
+                   !NT_SUCCESS(ProbeForWrite((void *)(uintptr_t)a.data, a.size, 1))))
+        goto done;
+
+    um_lock(&g_lock);
+    Proc *q = proc_of(p, false);
+    Object *ad = object(q, a.adapter, K_ADAPTER);
+    Object *dev = object(q, a.device, K_DEVICE);
+    Object *ctx = object(q, a.context, K_CONTEXT);
+    st = ST_INVALID_PARAM;
+    UINT32 size = a.size;
+    if (ad && (!a.device || (dev && dev->luid == ad->luid)) &&
+              (!a.context || (ctx && ctx->device == a.device)))
+        st = DxgkRenderEscape(ad->luid, p, dev ? dev->kmd : 0, ctx ? ctx->kmd : 0, a.flags, data, &size);
+    um_unlock(&g_lock);
+    if (st == ST_OK && size > a.size) st = ST_BUFFER_TOO_SMALL;
+    if (st == ST_OK && size && !out(a.data, data, size)) st = ST_ACCESS_VIOLATION;
+done:
+    kfree(data);
+    return st;
+}
+
 static UINT64 wait_from_cpu(UmProcess *p, UINT64 args)
 {
     WaitFromCpu a;
@@ -1540,6 +1574,7 @@ static UINT64 sys_dxgk(UINT64 op, UINT64 args, UINT64 a3, UINT64 a4)
         return st;
     }
     case OP_CREATE_DEVICE: SIMPLE(CreateDevice, create_device(q_, &a_));
+    case OP_ESCAPE: return escape_driver(p, args);
     case OP_DESTROY_DEVICE: {
         HandleOnly a;
         if (!in(&a, args, sizeof(a))) return ST_ACCESS_VIOLATION;

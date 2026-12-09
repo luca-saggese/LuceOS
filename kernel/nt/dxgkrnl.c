@@ -3460,6 +3460,65 @@ static DxgkDev *dev_of(DxgkAdapter *a, UINT32 h)
     return NULL;
 }
 
+UINT32 DxgkRenderEscape(UINT64 luid, void *owner, UINT32 dev, UINT32 ctx,
+                        UINT32 flags, void *data, UINT32 *size)
+{
+    render_lock();
+    DxgkAdapter *a = render_adapter(luid);
+    NT_STATUS st = NT_STATUS_NOT_SUPPORTED;
+    if (!a || !a->drv->full.DxgkDdiEscape || (flags & ~DXGK_ESCAPE_HARDWARE_ACCESS))
+        goto exit;
+    DxgkDev *d = dev_of(a, dev);
+    if ((dev && (!d || !d->proc || d->proc->owner != owner)) || (ctx && (!d || !a->sched))) {
+        st = NT_STATUS_INVALID_PARAMETER;
+        goto exit;
+    }
+
+    lock(a);
+    bool hardware = (flags & DXGK_ESCAPE_HARDWARE_ACCESS) != 0;
+    bool scheduler_locked = a->sched && (hardware || d);
+    if (scheduler_locked) sch_lock(a);
+    DxgkCtx *c = ctx ? ctx_of(a, ctx) : NULL;
+    if (ctx && (!c || c->dev != d || c->closing)) {
+        st = NT_STATUS_INVALID_PARAMETER;
+        goto unlock;
+    }
+    if (c && c->lost) {
+        st = ST_DEVICE_REMOVED;
+        goto unlock;
+    }
+    if (scheduler_locked && !hardware) {
+        sch_unlock(a);
+        scheduler_locked = false;
+    }
+    DxgkProc *p = d ? d->proc : NULL;
+    if (!p)
+        for (p = a->procs; p && p->owner != owner; p = p->next) {}
+
+    DXGKARG_ESCAPE request = {
+        .hDevice = d ? d->kmd : NULL,
+        .Flags = flags,
+        .pPrivateDriverData = data,
+        .PrivateDriverDataSize = *size,
+        .hContext = c ? c->kmd : NULL,
+        .hKmdProcessHandle = p ? p->kmd : NULL,
+    };
+    NtDriverTrace trace = NtDriverTraceBegin("wddm", a->drv->service, "Escape.DriverPrivate");
+    NtDriverTracePoint(trace, "flags", flags);
+    NtDriverTracePoint(trace, "bytes", *size);
+    NtDriverTracePoint(trace, "device", dev);
+    NtDriverTracePoint(trace, "context", ctx);
+    st = a->drv->full.DxgkDdiEscape(a->ctx, &request);
+    NtDriverTraceEnd(trace, (UINT32)st);
+    *size = request.PrivateDriverDataSize;
+unlock:
+    if (scheduler_locked) sch_unlock(a);
+    unlock(a);
+exit:
+    render_unlock();
+    return (UINT32)st;
+}
+
 static UINT32 handle_new(void)
 {
     if (!++g_handles || g_handles == RANGE_PAGES) g_handles = 0x40000000u;

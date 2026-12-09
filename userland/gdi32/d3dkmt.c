@@ -57,9 +57,29 @@ enum {
     OP_SUBMIT_COMMAND, OP_SIGNAL_FROM_GPU2, OP_WAIT_FROM_GPU, OP_SHARE_OBJECTS, OP_QUERY_RESOURCE_INFO_FROM_NT,
     OP_OPEN_RESOURCE_FROM_NT, OP_OPEN_SYNC_FROM_NT2,
     OP_CREATE_CONTEXT, OP_RENDER_LEGACY, OP_LOCK_LEGACY, OP_UNLOCK_LEGACY, OP_CREATE_ALLOCATION_LEGACY, OP_OPEN_PRIMARY_ADAPTER,
+    OP_CREATE_ALLOCATION_NATIVE_LEGACY, OP_ESCAPE,
 };
 
 static LONG kmt(ULONG op, void *args) { return args ? NtNovaDxgkCtl(op, args) : ST_INVALID; }
+
+GDIAPI LONG D3DKMTEscape(D3DKMT_ESCAPE *args)
+{
+#ifdef _WIN64
+    _Static_assert(sizeof(D3DKMT_ESCAPE) == 32, "D3DKMT_ESCAPE x64");
+    return kmt(OP_ESCAPE, args);
+#else
+    if (!args) return ST_INVALID;
+    struct {
+        UINT adapter, device, type, flags;
+        UINT64 data;
+        UINT size, context;
+    } request = {args->hAdapter, args->hDevice, args->Type, args->Flags,
+                 (UINT64)(UINT_PTR)args->pPrivateDriverData, args->PrivateDriverDataSize, args->hContext};
+    _Static_assert(sizeof(request) == 32, "D3DKMT_ESCAPE x86 thunk");
+    return kmt(OP_ESCAPE, &request);
+#endif
+}
+
 
 static LONG open_primary(D3DKMT_HANDLE *adapter, LUID *luid, D3DDDI_VIDEO_PRESENT_SOURCE_ID *source)
 {
