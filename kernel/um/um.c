@@ -2003,14 +2003,18 @@ static RamNode *loader_file(Loader *L, RamNode *file, const char *name, char *pa
     DesktopLock();
     package_graph(p);
     if (!file) file = find_dll(p, name, L->dep_dir);
+    /* Keep the filesystem locked so resolution and pinning are atomic.
+     * Disk I/O for the pin needs only the filesystem lock. Releasing the
+     * desktop here lets input and the presenter keep running. */
+    DesktopUnlockAlone();
     if (file && L->npins < UM_MAX_MODULES) {
-        RamfsPin(file);                     /* (reads it in, on a mounted volume) */
+        RamfsPin(file);
         L->pins[L->npins++] = file;
         RamfsPath(file, path, cap);
         *dir = file->parent;
         if (!file->data && file->size) file = NULL;  /* it could not be read */
     } else file = NULL;
-    DesktopUnlock();
+    FsUnlock();
     if (L->bkl) bkl_drop();
     if (L->plock) um_lock_excl(&p->lock);
     return file;
