@@ -28,6 +28,8 @@
 #include "../arch/x86_64/paging.h"
 #include "../arch/x86_64/cpu.h"
 #include "../um/um.h"
+#include "../um/um_internal.h"
+#include "../ke/irql.h"
 #include "../ke/probe.h"
 
 #define IoReadAccess    0
@@ -36,6 +38,19 @@
 #define MmNonCached     0
 #define ALLOCATED_MDL_TAG 0x4d44
 #define DRIVER_MEMORY_TAG 0x6d4d744e           /* 'NtMm' */
+
+NT_API void *nt_MmSecureVirtualMemory(void *address, UINT64 size, UINT32 protect)
+{
+    UmProcess *process = UmCurrent();
+    return process && KeIrql() <= APC_LEVEL
+        ? um_secure_vm(process, (UINT64)(uintptr_t)address, size, protect) : NULL;
+}
+
+NT_API void nt_MmUnsecureVirtualMemory(void *token)
+{
+    UmProcess *process = UmCurrent();
+    if (process && token && KeIrql() <= APC_LEVEL) um_unsecure_vm(process, token);
+}
 
 void *nt_MmHighestUserAddress = (void *)(uintptr_t)(USER_PROBE_LIMIT - 1);
 void *nt_MmUserProbeAddress = (void *)(uintptr_t)USER_PROBE_LIMIT;
@@ -94,6 +109,26 @@ static uintptr_t frame_of(UINT64 va, bool write, bool user)
 NT_API UINT64 nt_MmSizeOfMdl(void *va, UINT64 len)
 {
     return sizeof(NT_MDL) + 8ull * span_pages((UINT64)(uintptr_t)va, len);
+}
+
+/* The legacy MmCreateMdl either initializes the caller's storage or
+ * allocates a standalone descriptor from nonpaged pool. It never locks
+ * the buffer or allocates its physical pages. */
+NT_API NT_MDL *nt_MmCreateMdl(NT_MDL *m, void *va, UINT64 len)
+{
+    UINT64 v = (UINT64)(uintptr_t)va;
+    if (len > UINT32_MAX || len > UINT64_MAX - v) return NULL;
+    UINT64 bytes = nt_MmSizeOfMdl(va, len);
+    if (bytes > UINT16_MAX) return NULL;
+    if (!m) m = nt_ExAllocatePoolWithTag(0, bytes, DRIVER_MEMORY_TAG);
+    if (!m) return NULL;
+
+    memset(m, 0, sizeof(*m));
+    m->Size = (short)bytes;
+    m->StartVa = (void *)(uintptr_t)(v & ~(UINT64)(PAGE_SIZE - 1));
+    m->ByteOffset = (UINT32)(v & (PAGE_SIZE - 1));
+    m->ByteCount = (UINT32)len;
+    return m;
 }
 
 NT_API NT_MDL *nt_IoAllocateMdl(void *va, UINT32 len, UINT8 secondary, UINT8 charge_quota, NT_IRP *irp)
@@ -185,6 +220,12 @@ NT_API NT_MDL *nt_MmAllocatePagesForMdlEx(UINT64 low, UINT64 high, UINT64 skip,
         return NULL;
     }
     return m;
+}
+
+NT_API NT_MDL *nt_MmAllocatePagesForMdl(UINT64 low, UINT64 high, UINT64 skip, UINT64 bytes)
+{
+    if (bytes > UINT32_MAX - (PAGE_SIZE - 1)) return NULL;
+    return nt_MmAllocatePagesForMdlEx(low, high, skip, bytes, 1 /* MmCached */, 0);
 }
 
 NT_API void nt_IoFreeMdl(NT_MDL *m)

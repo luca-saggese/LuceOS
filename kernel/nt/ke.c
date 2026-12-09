@@ -686,6 +686,29 @@ NT_API UINT8 nt_KeInvalidateAllCaches(void)
     return 1;
 }
 
+NT_API void nt_KeInvalidateRangeAllCaches(void *base, UINT32 length)
+{
+    if (!length) return;
+    CpuidResult features = cpuid(1, 0);
+    UINT32 line = ((features.ebx >> 8) & 0xff) * 8;
+    UINT64 address = (UINT64)(uintptr_t)base;
+    if (!(features.edx & (1u << 19)) || !line || (line & (line - 1)) ||
+        length - 1 > UINT64_MAX - address) {
+        smp_invalidate_caches();
+        return;
+    }
+
+    /* CLFLUSH is coherent across processors and aliases of each line. */
+    UINT64 mask = (UINT64)line - 1;
+    UINT64 last = (address + length - 1) & ~mask;
+    __asm__ volatile ("mfence" ::: "memory");
+    for (UINT64 at = address & ~mask;; at += line) {
+        __asm__ volatile ("clflush (%0)" :: "r"((uintptr_t)at) : "memory");
+        if (at == last) break;
+    }
+    __asm__ volatile ("mfence" ::: "memory");
+}
+
 NT_API INT64 nt_KeQueryPerformanceCounter(INT64 *freq)
 {
     if (freq) *freq = (INT64)(g_tsc_per_tick * 100);

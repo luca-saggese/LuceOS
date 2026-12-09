@@ -191,5 +191,12 @@ NT_API void nt_KeLeaveCriticalRegion(void)
 NT_API UINT8 nt_KeAreApcsDisabled(void)
 {
     Thread *thread = sched_current();
-    return KeIrql() >= APC_LEVEL || (thread && thread->nt_apc_disable);
+    return thread && thread->nt_apc_disable;
+}
+
+NT_API UINT8 nt_KeAreAllApcsDisabled(void)
+{
+    /* A critical region suppresses normal APCs only. Guarded mutexes
+     * use fast-mutex semantics on Windows 8 and later and raise IRQL. */
+    return KeIrql() >= APC_LEVEL;
 }
