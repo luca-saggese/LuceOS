@@ -4,6 +4,8 @@
 #include "../mm/pmm.h"
 
 NT_API UINT64 nt_RtlCmDecodeMemIoResource(const NT_CM_PARTIAL_RESOURCE_DESCRIPTOR *r, UINT64 *start);
+#define CM_MEMORY_PREFETCHABLE 0x0004u
+#define ALLOCATION_FROM_END_OF_SEGMENT (1u << 6)
 
 bool DxgkLegacyResourceContains(const NT_CM_RESOURCE_LIST *resources, UINT64 phys, UINT64 bytes)
 {
@@ -69,57 +71,150 @@ NT_STATUS DxgkLegacyReadMemory(DxgkLegacyMemory *mem, const DXGK_QUERYSEGMENTOUT
     return NT_STATUS_SUCCESS;
 }
 
-/* Return the end of the blocked area if it overlaps the proposed range. */
-static UINT64 blocked_end(const DxgkLegacyMemory *mem, UINT64 start, UINT64 end)
+void DxgkLegacyKeepPostScanout(DxgkLegacyMemory *mem, const NT_CM_RESOURCE_LIST *resources,
+                              UINT64 phys, UINT64 bytes)
 {
-    UINT64 skip = start;
-    if (mem->post_size && mem->post_base <= UINT64_MAX - mem->post_size &&
-        mem->post_base < end && start < mem->post_base + mem->post_size)
-        skip = mem->post_base + mem->post_size;
-    for (const DxgkLegacyRange *r = mem->ranges; r; r = r->next)
-        if (r->cpu_phys < end && start < r->cpu_phys + r->size && r->cpu_phys + r->size > skip)
-            skip = r->cpu_phys + r->size;
-    return skip;
+    mem->post_base = phys;
+    mem->post_size = bytes;
+    if (!mem->firmware_uma || !resources || resources->Count != 1 || !bytes) return;
+    const NT_CM_PARTIAL_RESOURCE_LIST *list = &resources->List[0].PartialResourceList;
+    for (UINT32 i = 0; i < list->Count; i++) {
+        const NT_CM_PARTIAL_RESOURCE_DESCRIPTOR *r = &list->PartialDescriptors[i];
+        if ((r->Type != NT_CmResourceTypeMemory && r->Type != 7 /* MemoryLarge */) ||
+            !(r->Flags & CM_MEMORY_PREFETCHABLE)) continue;
+        UINT64 start;
+        UINT64 length = nt_RtlCmDecodeMemIoResource(r, &start);
+        if (phys < start || bytes > length || phys - start > length - bytes) continue;
+        UINT64 offset = phys - start;
+        for (UINT32 j = 0; j < mem->count; j++) {
+            const DxgkLegacySegment *s = &mem->segments[j];
+            if (s->cpu_base && s->gpu_base == 0 && (s->flags & DXGK_SEGMENT_DIRECT_FLIP) &&
+                bytes <= s->size && offset <= s->size - bytes) {
+                mem->post_alias = s->cpu_base + offset;
+                return;
+            }
+        }
+    }
 }
 
-static bool reserve_segment(DxgkLegacyMemory *mem, UINT32 id, UINT64 size, UINT64 align, DxgkLegacyRange *range)
+static UINT64 blocked_edge(UINT64 start, UINT64 end, UINT64 base, UINT64 size, bool from_end, UINT64 edge)
+{
+    if (!size || base >= end || base > UINT64_MAX - size || base + size <= start) return edge;
+    if (from_end) return base < edge ? base : edge;
+    return base + size > edge ? base + size : edge;
+}
+
+static bool reserve_segment(DxgkLegacyMemory *mem, UINT32 id, UINT64 size, UINT64 align,
+                            bool from_end, bool reuse_post_alias, bool allow_aperture,
+                            bool require_aperture, DxgkLegacyRange *range)
 {
     const DxgkLegacySegment *s = &mem->segments[id - 1];
-    if (!s->cpu_base) return false;
+    const bool aperture = (s->flags & DXGK_SEGMENT_APERTURE) != 0;
+    if ((aperture && !allow_aperture) || (!aperture && require_aperture)) return false;
+    UINT64 limit = s->commit_limit;
+    const UINT64 base = aperture ? 0 : s->cpu_base;
+    if (aperture) {
+        if (s->flags & (DXGK_SEGMENT_AGP | DXGK_SEGMENT_BANKED | DXGK_SEGMENT_RESERVED_SYSMEM))
+            return false;
+        UINT64 end = s->size;
+        if (id == mem->paging_segment) {
+            const UINT64 reserved = 2ull * mem->paging_size;
+            if (reserved > end) return false;
+            end -= reserved;
+        }
+        if (!limit || limit > end) limit = end;
+    } else if (!base) return false;
     if (s->flags & DXGK_SEGMENT_USE_64KB_PAGES) {
         const UINT64 granule = 0x10000;
         if (size > UINT64_MAX - (granule - 1)) return false;
         size = (size + granule - 1) & ~(granule - 1);
         if (align < granule) align = granule;
     }
-    for (UINT64 offset = 0; size <= s->commit_limit && offset <= s->commit_limit - size;) {
-        UINT64 start = s->cpu_base + offset;
-        UINT64 skip = blocked_end(mem, start, start + size);
-        if (skip == start) {
-            *range = (DxgkLegacyRange){mem->ranges, offset, start, size, id};
+    if (size > limit) return false;
+    const UINT64 last_offset = limit - size;
+    const UINT64 align_mask = align - 1;
+    for (UINT64 offset = from_end ? last_offset & ~align_mask : 0; offset <= last_offset;) {
+        const UINT64 start = base + offset;
+        const UINT64 end = start + size;
+        const UINT64 clear = from_end ? end : start;
+        UINT64 edge = clear;
+        if (!aperture) {
+            edge = blocked_edge(start, end, mem->post_base, mem->post_size, from_end, edge);
+            if (!reuse_post_alias && mem->post_alias)
+                edge = blocked_edge(start, end, mem->post_alias, mem->post_size, from_end, edge);
+        }
+        for (const DxgkLegacyRange *r = mem->ranges; r; r = r->next) {
+            if (aperture && !r->cpu_phys && r->segment == id)
+                edge = blocked_edge(start, end, r->offset, r->size, from_end, edge);
+            else if (!aperture && r->cpu_phys)
+                edge = blocked_edge(start, end, r->cpu_phys, r->size, from_end, edge);
+        }
+        if (edge == clear) {
+            *range = (DxgkLegacyRange){mem->ranges, offset, aperture ? 0 : start, size, id};
             mem->ranges = range;
             return true;
         }
-        UINT64 next = skip - s->cpu_base;
-        if (next > UINT64_MAX - (align - 1)) break;
-        offset = (next + align - 1) & ~(align - 1);
+        if (from_end) {
+            if (edge < base || edge - base < size) break;
+            offset = (edge - base - size) & ~align_mask;
+        } else {
+            const UINT64 next = edge - base;
+            if (next > UINT64_MAX - align_mask) break;
+            offset = (next + align_mask) & ~align_mask;
+        }
     }
     return false;
 }
 
-bool DxgkLegacyReserveVisible(DxgkLegacyMemory *mem, UINT32 set, UINT32 preferred, UINT64 size,
-                              UINT64 alignment, DxgkLegacyRange *range)
+static bool reserve(DxgkLegacyMemory *mem, UINT32 set, UINT32 preferred, UINT64 size,
+                    UINT64 alignment, UINT32 allocation_flags, bool reuse_post_alias,
+                    bool allow_aperture, bool require_aperture, DxgkLegacyRange *range)
 {
     if (range->segment || !size || size > UINT64_MAX - (PAGE_SIZE - 1)) return false;
     if (alignment && (alignment & (alignment - 1))) return false;
     if (alignment < PAGE_SIZE) alignment = PAGE_SIZE;
     size = (size + PAGE_SIZE - 1) & ~(UINT64)(PAGE_SIZE - 1);
-    if (preferred && preferred <= mem->count && (set & (1u << (preferred - 1))) &&
-        reserve_segment(mem, preferred, size, alignment, range)) return true;
+    /* Each of the five preferences packs a one-based segment ID and direction. */
+    for (UINT32 shift = 0; shift < 30; shift += 6) {
+        const UINT32 choice = preferred >> shift;
+        const UINT32 id = choice & 31u;
+        if (!id || id > mem->count) continue;
+        const UINT32 bit = 1u << (id - 1);
+        if (!(set & bit)) continue;
+        if (reserve_segment(mem, id, size, alignment, (choice & 32u) != 0, reuse_post_alias,
+                            allow_aperture, require_aperture, range))
+            return true;
+        /* This segment has no hole large enough in either direction. */
+        set &= ~bit;
+    }
+    const bool from_end = (allocation_flags & ALLOCATION_FROM_END_OF_SEGMENT) != 0;
     for (UINT32 i = 0; i < mem->count; i++)
-        if (i + 1 != preferred && (set & (1u << i)) &&
-            reserve_segment(mem, i + 1, size, alignment, range)) return true;
+        if ((set & (1u << i)) &&
+            reserve_segment(mem, i + 1, size, alignment, from_end, reuse_post_alias,
+                            allow_aperture, require_aperture, range))
+            return true;
     return false;
+}
+
+bool DxgkLegacyReserveVisibleEx(DxgkLegacyMemory *mem, UINT32 set, UINT32 preferred, UINT64 size,
+                               UINT64 alignment, UINT32 allocation_flags, bool reuse_post_alias,
+                               DxgkLegacyRange *range)
+{
+    return reserve(mem, set, preferred, size, alignment, allocation_flags, reuse_post_alias, false, false, range);
+}
+
+bool DxgkLegacyReserveVisible(DxgkLegacyMemory *mem, UINT32 set, UINT32 preferred, UINT64 size,
+                              UINT64 alignment, DxgkLegacyRange *range)
+{
+    return DxgkLegacyReserveVisibleEx(mem, set, preferred, size, alignment, 0, false, range);
+}
+
+bool DxgkLegacyReserveAllocation(DxgkLegacyMemory *mem, UINT32 set, UINT32 preferred, UINT64 size,
+                                 UINT64 alignment, UINT32 allocation_flags, bool allow_aperture,
+                                 bool require_aperture, DxgkLegacyRange *range)
+{
+    return reserve(mem, set, preferred, size, alignment, allocation_flags, false,
+                   allow_aperture, require_aperture, range);
 }
 
 void DxgkLegacyRelease(DxgkLegacyMemory *mem, DxgkLegacyRange *range)
