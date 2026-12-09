@@ -63,6 +63,10 @@ uintptr_t pmm_alloc_pages_below(size_t count, uintptr_t limit);
 /* Allocate an aligned run entirely inside [low, end). Alignment is in pages. */
 uintptr_t pmm_alloc_aligned_range(size_t count, uintptr_t low, uintptr_t end, size_t align);
 
+/* As above with a power-of-two boundary in pages. The run stays on one
+ * side of every boundary. Zero allows any run. */
+uintptr_t pmm_alloc_bounded_range(size_t count, uintptr_t low, uintptr_t end, size_t align, size_t boundary);
+
 typedef struct {
     UINT64 base;
     UINT64 bytes;

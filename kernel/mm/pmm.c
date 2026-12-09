@@ -425,10 +425,11 @@ bool pmm_boot_reserved_span(UINT64 base, UINT64 bytes)
     return false;
 }
 
-uintptr_t pmm_alloc_aligned_range(size_t count, uintptr_t low, uintptr_t end, size_t align)
+uintptr_t pmm_alloc_bounded_range(size_t count, uintptr_t low, uintptr_t end, size_t align, size_t boundary)
 {
     if (!count || !align || (align & (align - 1)) || low >= end) return 0;
-    if (!low && align == 1) return pmm_alloc_pages_below(count, end);
+    if (boundary && ((boundary & (boundary - 1)) || count > boundary)) return 0;
+    if (!low && align == 1 && !boundary) return pmm_alloc_pages_below(count, end);
 
     size_t i = low / PAGE_SIZE + ((low % PAGE_SIZE) != 0);
     size_t last = end / PAGE_SIZE;
@@ -437,6 +438,7 @@ uintptr_t pmm_alloc_aligned_range(size_t count, uintptr_t low, uintptr_t end, si
     if (last > pmm.total_pages) last = pmm.total_pages;
     while (i < last && count <= last - i) {
         i = ALIGN_UP(i, align);
+        if (boundary && (i & (boundary - 1)) > boundary - count) i = ALIGN_UP(i, boundary);
         if (i >= last || count > last - i) break;
         size_t used = i;
         while (used < i + count && !bitmap_test(used)) used++;
@@ -450,6 +452,11 @@ uintptr_t pmm_alloc_aligned_range(size_t count, uintptr_t low, uintptr_t end, si
     }
     lock_release(&pmm.lock);
     return 0;
+}
+
+uintptr_t pmm_alloc_aligned_range(size_t count, uintptr_t low, uintptr_t end, size_t align)
+{
+    return pmm_alloc_bounded_range(count, low, end, align, 0);
 }
 
 /* -----------------------------------------------------------------------

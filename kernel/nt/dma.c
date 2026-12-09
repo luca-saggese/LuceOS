@@ -73,56 +73,97 @@ typedef struct Contig {
     struct Contig *next;
     UINT64         pa;
     size_t         pages;
+    void          *va;
+    bool           mapped;                  /* separate cached NX alias */
 } Contig;
 
 static KSpinLock g_lock = KSPINLOCK_INIT;
 static Contig   *g_contig;
 
-/* @size bytes of zeroed, contiguous memory from @low up to @high (the
- * highest address it may use): its kernel address, *@pa where it is */
-static void *contig_alloc(UINT64 size, UINT64 low, UINT64 high, UINT64 *pa)
+bool NtDmaCopyContiguous(UINT64 pa, size_t bytes, void *target)
 {
+    bool copied = false;
+    IrqState flags = spin_lock_irqsave(&g_lock);
+    for (const Contig *c = g_contig; c; c = c->next) {
+        UINT64 span = (UINT64)c->pages * PAGE_SIZE;
+        if (pa < c->pa || bytes > span || pa - c->pa > span - bytes) continue;
+        memcpy(target, (const UINT8 *)c->va + (pa - c->pa), bytes);
+        copied = true;
+        break;
+    }
+    spin_unlock_irqrestore(&g_lock, flags);
+    return copied;
+}
+
+/* Zeroed physical pages from [low, high]. @nx requests a cached,
+ * non-executable system alias in place of the ordinary physical map. */
+static void *contig_alloc_bounded(UINT64 size, UINT64 low, UINT64 high, UINT64 boundary,
+                                 bool nx, UINT64 *pa)
+{
+    if (!size || size > PHYSMAP_LIMIT || low > high ||
+        (boundary && ((boundary & (boundary - 1)) || boundary < PAGE_SIZE))) return NULL;
     size_t pages = (size_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
     UINT64 limit = high >= PHYSMAP_LIMIT - 1 ? PHYSMAP_LIMIT : high + 1;
     Contig *c = kzalloc(sizeof(*c));
-    if (!c || !pages) { kfree(c); return NULL; }
-    uintptr_t p = pmm_alloc_pages_below(pages, limit);
-    if (p && p < low) {                        /* (rarely asked for: then the next run up) */
-        pmm_free_pages(p, pages);
-        p = 0;
-    }
+    if (!c) return NULL;
+    uintptr_t p = pmm_alloc_bounded_range(pages, low, limit, 1, (size_t)(boundary / PAGE_SIZE));
     if (!p) { kfree(c); return NULL; }
+
+    UINT64 bytes = (UINT64)pages * PAGE_SIZE;
+    void *direct = (void *)(uintptr_t)(PHYSMAP_BASE + p);
+    memset(direct, 0, (size_t)bytes);
+    void *va = nx ? map_io(p, bytes, false) : direct;
+    if (!va) {
+        pmm_free_pages(p, pages);
+        kfree(c);
+        return NULL;
+    }
     c->pa = p;
     c->pages = pages;
+    c->va = va;
+    c->mapped = nx;
     IrqState s = spin_lock_irqsave(&g_lock);
     c->next = g_contig;
     g_contig = c;
     spin_unlock_irqrestore(&g_lock, s);
-    void *va = (void *)(uintptr_t)(PHYSMAP_BASE + p);
-    memset(va, 0, pages * PAGE_SIZE);
     if (pa) *pa = p;
     return va;
 }
 
-static bool contig_free(UINT64 pa)
+static void *contig_alloc(UINT64 size, UINT64 low, UINT64 high, UINT64 *pa)
+{
+    return contig_alloc_bounded(size, low, high, 0, false, pa);
+}
+
+static bool contig_release(UINT64 pa, const void *va)
 {
     IrqState s = spin_lock_irqsave(&g_lock);
     Contig *found = NULL;
-    for (Contig **pp = &g_contig; *pp; pp = &(*pp)->next)
-        if ((*pp)->pa == pa) { found = *pp; *pp = found->next; break; }
+    for (Contig **pp = &g_contig; *pp; pp = &(*pp)->next) {
+        if (va ? (*pp)->va == va : (*pp)->pa == pa) {
+            found = *pp;
+            *pp = found->next;
+            break;
+        }
+    }
     spin_unlock_irqrestore(&g_lock, s);
     if (!found) return false;
+    if (found->mapped) kernel_unmap_frames(found->va, found->pages);
     pmm_free_pages(found->pa, found->pages);
     kfree(found);
     return true;
 }
 
-static UINT64 pa_of(const void *va) { return (UINT64)(uintptr_t)va - PHYSMAP_BASE; }
+static bool contig_free(UINT64 pa) { return contig_release(pa, NULL); }
 
 NT_API void *nt_MmAllocateContiguousMemorySpecifyCache(UINT64 size, INT64 low, INT64 high, INT64 boundary, int cache)
 {
-    (void)boundary; (void)cache;               /* (a run never crosses a boundary its own size or larger: pages are from 0) */
-    return contig_alloc(size, (UINT64)low, (UINT64)high, NULL);
+    void *result = contig_alloc_bounded(size, (UINT64)low, (UINT64)high, (UINT64)boundary, false, NULL);
+    if (!result)
+        kprintf("[NT DMA] contiguous allocation failed caller=%p bytes=0x%llx low=0x%llx high=0x%llx boundary=0x%llx cache=%d\n",
+                __builtin_return_address(0), (unsigned long long)size, (unsigned long long)low,
+                (unsigned long long)high, (unsigned long long)boundary, cache);
+    return result;
 }
 
 NT_API void *nt_MmAllocateContiguousMemory(UINT64 size, INT64 high)
@@ -130,9 +171,19 @@ NT_API void *nt_MmAllocateContiguousMemory(UINT64 size, INT64 high)
     return contig_alloc(size, 0, (UINT64)high, NULL);
 }
 
+NT_API void *nt_MmAllocateContiguousNodeMemory(UINT64 size, INT64 low, INT64 high, INT64 boundary,
+                                             UINT32 protect, UINT32 ideal_node)
+{
+    (void)ideal_node;              /* one physical allocator, so no node preference */
+    /* The physical map is cached. Avoid exposing a conflicting noncached
+     * or write-combined alias to RAM. */
+    if (protect != 0x04 /* PAGE_READWRITE */) return NULL;
+    return contig_alloc_bounded(size, (UINT64)low, (UINT64)high, (UINT64)boundary, true, NULL);
+}
+
 NT_API void nt_MmFreeContiguousMemory(void *va)
 {
-    if (va && !contig_free(pa_of(va))) kprintf("[NT] MmFreeContiguousMemory(%p): not contiguous memory\n", va);
+    if (va && !contig_release(0, va)) kprintf("[NT] MmFreeContiguousMemory(%p): not contiguous memory\n", va);
 }
 
 NT_API void nt_MmFreeContiguousMemorySpecifyCache(void *va, UINT64 size, int cache)
