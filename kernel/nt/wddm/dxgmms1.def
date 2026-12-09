@@ -1,0 +1,4 @@
+LIBRARY dxgmms1.sys
+EXPORTS
+    VidMmInterface @1 DATA
+    VidSchInterface @2 DATA
