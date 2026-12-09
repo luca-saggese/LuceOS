@@ -83,7 +83,7 @@ fi
 
 QEMU_ARGS=(
     -machine q35
-    -cpu qemu64,+rdtscp,+xsave,+xsaveopt,+avx,+f16c
+    -cpu qemu64,+rdtscp,+xsave,+xsaveopt,+avx,+f16c,+smep,+smap
     -m "${RAM_MB}M"
     -smp 4
     -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}"

@@ -309,7 +309,7 @@ class Nova:
         else:
             audio = []
         self.launched = time.time()
-        qemu_args = ([qemu_binary(), '-machine', 'q35'] + accel_args() + ['-cpu', 'qemu64,+rdtscp,+ssse3,+sse4.1,+sse4.2,+popcnt,+xsave,+xsaveopt,+avx,+f16c' + cpu_flags,
+        qemu_args = ([qemu_binary(), '-machine', 'q35'] + accel_args() + ['-cpu', 'qemu64,+rdtscp,+ssse3,+sse4.1,+sse4.2,+popcnt,+xsave,+xsaveopt,+avx,+f16c,+smep,+smap' + cpu_flags,
                                    '-m', str(mem), '-smp', str(smp),
                                    '-drive', f'if=pflash,format=raw,readonly=on,file={OVMF}',
                                    *([] if img is False else      # img=False: no boot disk (the boot device is in extra_args)
