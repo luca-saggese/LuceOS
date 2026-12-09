@@ -28,6 +28,8 @@
 #include "../ke/scheduler.h"
 #include "../nt/nt.h"
 
+NT_API NT_STATUS nt_ZwAllocateLocallyUniqueId(UINT64 *luid);
+
 #define ST_SUCCESS                0x00000000u
 #define ST_USER_APC               0x000000C0u
 #define ST_PROCESS_NOT_IN_JOB     0x00000124u
@@ -339,9 +341,9 @@ static UINT64 sys_set_timer_resolution(UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a
 static UINT64 sys_allocate_luid(UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a4)
 {
     (void)a2; (void)a3; (void)a4;
-    static volatile UINT32 next = 0x10000;
-    UINT32 luid[2] = { __atomic_add_fetch(&next, 1, __ATOMIC_SEQ_CST), 0 };
-    return put(a1, luid, sizeof(luid)) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
+    UINT64 luid;
+    nt_ZwAllocateLocallyUniqueId(&luid);
+    return put(a1, &luid, sizeof(luid)) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
 /* -----------------------------------------------------------------------

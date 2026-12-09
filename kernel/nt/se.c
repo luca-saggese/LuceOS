@@ -17,6 +17,7 @@
  * it builds and copies them so a driver's own bookkeeping holds.
  */
 #include "nt.h"
+#include "../um/um_internal.h"
 #include "ntapi.h"
 #include "../lib/string.h"
 
@@ -117,6 +118,12 @@ typedef struct _NT_LUID {
     INT32  HighPart;
 } NT_LUID;
 
+NT_API UINT8 nt_SeSinglePrivilegeCheck(NT_LUID privilege, INT8 previous_mode)
+{
+    if (previous_mode == 0) return 1;      /* KernelMode */
+    return privilege.HighPart == 0 && um_privilege_enabled(privilege.LowPart);
+}
+
 _Static_assert(sizeof(NT_SECURITY_DESCRIPTOR) == 40 && NT_OFFSET(NT_SECURITY_DESCRIPTOR, Owner) == 8 &&
                NT_OFFSET(NT_SECURITY_DESCRIPTOR, Dacl) == 32, "SECURITY_DESCRIPTOR");
 _Static_assert(sizeof(NT_SECURITY_DESCRIPTOR_RELATIVE) == 20 && NT_OFFSET(NT_SECURITY_DESCRIPTOR_RELATIVE, Dacl) == 16,
@@ -131,9 +138,36 @@ _Static_assert(sizeof(NT_SID) == 12 && sizeof(NT_LUID) == 8, "SID, LUID");
  * SIDs
  * ----------------------------------------------------------------------- */
 
-NT_API UINT32 nt_RtlLengthSid(void *Sid)
+NT_API UINT32 nt_RtlLengthRequiredSid(UINT32 subauthority_count)
 {
-    return 8u + 4u * ((NT_SID *)Sid)->SubAuthorityCount;
+    return NT_OFFSET(NT_SID, SubAuthority) + sizeof(UINT32) * subauthority_count;
+}
+
+NT_API UINT32 nt_RtlLengthSid(void *sid)
+{
+    return nt_RtlLengthRequiredSid(((const NT_SID *)sid)->SubAuthorityCount);
+}
+
+NT_API NT_STATUS nt_RtlInitializeSid(NT_SID *sid, const UINT8 authority[6], UINT8 subauthority_count)
+{
+    if (subauthority_count > NT_SID_MAX_SUB_AUTHORITIES) return NT_STATUS_INVALID_PARAMETER;
+    sid->Revision = NT_SID_REVISION;
+    sid->SubAuthorityCount = subauthority_count;
+    memcpy(sid->IdentifierAuthority, authority, sizeof(sid->IdentifierAuthority));
+    return NT_STATUS_SUCCESS;
+}
+
+NT_API UINT32 *nt_RtlSubAuthoritySid(NT_SID *sid, UINT32 index)
+{
+    return (UINT32 *)((UINT8 *)sid + NT_OFFSET(NT_SID, SubAuthority) + (size_t)index * sizeof(UINT32));
+}
+
+NT_API NT_STATUS nt_ZwAllocateLocallyUniqueId(UINT64 *luid)
+{
+    static UINT64 next = 0x10000;
+    if (!luid) return NT_STATUS_INVALID_PARAMETER;
+    *luid = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+    return NT_STATUS_SUCCESS;
 }
 
 static bool sid_valid(const NT_SID *s)
