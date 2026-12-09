@@ -14,6 +14,14 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+/* Callbacks kept by the ELF kernel use its calling convention when
+ * their implementation is compiled into the native graphics PE. */
+#ifdef NOVA_DXGK_PORT_PE
+#define NOVA_KERNEL_CALLBACK __attribute__((sysv_abi))
+#else
+#define NOVA_KERNEL_CALLBACK
+#endif
+
 /* Convenience aliases matching NT driver conventions */
 typedef uint8_t  UCHAR;
 typedef uint16_t USHORT;

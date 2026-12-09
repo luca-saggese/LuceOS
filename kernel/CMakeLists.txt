@@ -260,6 +260,7 @@ set(KERNEL_C_SOURCES
     nt/dxgkrnl.c
     nt/dxgkfixture.c
     nt/dxgkprimary.c
+    nt/dxgknv50.c
     nt/dxgklegacy.c
     nt/dxgkpaging.c
     nt/etw.c
