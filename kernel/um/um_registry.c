@@ -778,6 +778,9 @@ static void defaults(void)
      * to open (one not elevated may not make them) */
     kpath("Machine\\SYSTEM\\CurrentControlSet\\Hardware Profiles\\Current", false);
     kpath("Machine\\SOFTWARE\\Classes", false);
+    /* DXGKrnl opens the graphics control key to publish DxgKrnlVersion. */
+    kpath("Machine\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", false);
+    kpath("Machine\\SYSTEM\\CurrentControlSet\\Control\\Class", false);
     /* HKLM\SOFTWARE */
     RegKey *nt = kpath("Machine\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", false);
     if (!has_value(nt, "ProductName")) {
@@ -1061,6 +1064,11 @@ static void defaults(void)
     if (!has_value(txt, "")) { kset_sz(txt, "", "txtfile", 1); kset_sz(txt, "Content Type", "text/plain", 1); }
 
     /* HKLM\SYSTEM */
+    /* DXGKRNL reads this required DWORD when building DXGK_DEVICE_INFO
+     * for an ACPI adapter. LuceOS currently exposes an undocked profile. */
+    RegKey *dock = kpath("Machine\\SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\CurrentDockInfo", false);
+    if (!has_value(dock, "DockingState")) kset_dword(dock, "DockingState", 1 /* DOCKINFO_UNDOCKED */);
+
     RegKey *env = kpath("Machine\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", false);
     if (!has_value(env, "Path")) {
         kset_sz(env, "Path", "C:\\Programs;C:\\Windows\\System32", 2);
