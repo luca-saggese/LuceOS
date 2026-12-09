@@ -251,6 +251,7 @@ set(KERNEL_C_SOURCES
     cm/cm.c
     se/se.c
     io/io.c
+    nt/alpc.c
     nt/ci.c
     nt/cng.c
     nt/ci_roots.c
