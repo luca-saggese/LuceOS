@@ -8,10 +8,12 @@
 typedef NT_STATUS (NT_API *DxgkBuildPagingDdi)(void *ctx, DXGKARG_BUILDPAGINGBUFFER *args);
 
 /* Prepare one WDDM 1.x transfer or aperture operation. The caller holds
- * the adapter lock and owns resident, page-aligned paging DMA memory and
- * the allocations/MDLs it describes through the packet's retirement.
- * Resume a split transfer in a fresh buffer only after submitting the
- * emitted packet. An operation that emits no bytes ran on the CPU. */
+ * the adapter lock and owns the paging buffers and the allocations/MDLs
+ * through packet retirement. The DMA buffer base is page aligned. Each input
+ * cursor points at the next free byte and its size is the remaining capacity.
+ * Output sizes are the bytes added by this call, measured from cursor deltas.
+ * On BUFFER_FULL, submit the accumulated packet and resume in a fresh buffer
+ * with the returned multipass offset. A successful call can emit no DMA. */
 NT_STATUS DxgkBuildLegacyPaging(const DxgkLegacyMemory *mem, DxgkBuildPagingDdi build, void *ctx,
                                const DXGKARG_BUILDPAGINGBUFFER *op, UINT32 *written, UINT32 *priv_written, UINT32 *next);
 

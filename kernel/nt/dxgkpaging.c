@@ -61,15 +61,26 @@ static bool cursor_within(const void *start, UINT32 size, const void *end, UINT3
     return cursor >= base && cursor - base <= size && remaining <= size;
 }
 
+static bool paging_window(const void *cursor, UINT32 remaining, UINT32 capacity)
+{
+    uintptr_t address = (uintptr_t)cursor;
+    return remaining <= capacity && (!capacity || address > capacity - remaining) &&
+           address <= UINTPTR_MAX - remaining;
+}
+
 NT_STATUS DxgkBuildLegacyPaging(const DxgkLegacyMemory *mem, DxgkBuildPagingDdi build, void *ctx,
                                const DXGKARG_BUILDPAGINGBUFFER *op, UINT32 *written, UINT32 *priv_written, UINT32 *next)
 {
     *written = *priv_written = 0;
     *next = op->MultipassOffset;
     if (!build || !mem->paging_size) return NT_STATUS_NOT_SUPPORTED;
-    if (!op->pDmaBuffer || ((uintptr_t)op->pDmaBuffer & (PAGE_SIZE - 1)) || op->DmaSize != mem->paging_size ||
-        op->DmaBufferPrivateDataSize != mem->paging_private_size ||
-        (op->DmaBufferPrivateDataSize && !op->pDmaBufferPrivateData) || !valid_operation(mem, op))
+    if (!paging_window(op->pDmaBuffer, op->DmaSize, mem->paging_size) ||
+        !paging_window(op->pDmaBufferPrivateData, op->DmaBufferPrivateDataSize, mem->paging_private_size) ||
+        !valid_operation(mem, op))
+        return NT_STATUS_INVALID_PARAMETER;
+    UINT32 used = mem->paging_size - op->DmaSize;
+    uintptr_t dma_base = (uintptr_t)op->pDmaBuffer - used;
+    if (!dma_base || (dma_base & (PAGE_SIZE - 1)))
         return NT_STATUS_INVALID_PARAMETER;
 
     DXGKARG_BUILDPAGINGBUFFER call = *op;
@@ -80,7 +91,8 @@ NT_STATUS DxgkBuildLegacyPaging(const DxgkLegacyMemory *mem, DxgkBuildPagingDdi 
                        call.pDmaBufferPrivateData, call.DmaBufferPrivateDataSize))
         return NT_STATUS_INVALID_PARAMETER;
     UINT32 bytes = (UINT32)((uintptr_t)call.pDmaBuffer - (uintptr_t)op->pDmaBuffer);
-    if (st == DXGK_STATUS_PAGING_BUFFER_FULL &&
+    bool packed = used || op->DmaBufferPrivateDataSize < mem->paging_private_size;
+    if (st == DXGK_STATUS_PAGING_BUFFER_FULL && !packed &&
         (op->Operation != DXGK_OPERATION_TRANSFER || !bytes || call.MultipassOffset == op->MultipassOffset))
         return NT_STATUS_INVALID_PARAMETER;
     *written = bytes;
