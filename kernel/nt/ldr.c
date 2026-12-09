@@ -168,6 +168,7 @@ void NtDrvInit(void)
     NtKeInit();
     NtIoWorkerInit();
     NtExWorkerInit();
+    NtWnfInit();
     NtHardErrorInit();
     NtDxgkInit();
     HardwareDiagnosticsInit();
@@ -539,6 +540,7 @@ static NtDriver *new_driver(const char *service, const char *image, const char *
 
 static void free_driver(NtDriver *drv)
 {
+    NtWnfDriverGone(drv);
     NtPsForgetDriver(drv);
     NtCmForgetDriver(drv);
     if (drv->obj) {
@@ -589,6 +591,7 @@ static NtDriver *load_export_driver(const char *image)
     }
     NtPsNotifyImage(path, 0, m.base, m.size, true);
     drv->started = true;
+    NtWnfDriverStarted(drv);
     drv->next = g_drivers;
     g_drivers = drv;
     return drv;
@@ -685,6 +688,7 @@ static NTSTATUS drv_load(const char *service)
     for (NT_DEVICE_OBJECT *d = obj->DeviceObject; d; d = d->NextDevice) d->Flags &= ~NT_DO_DEVICE_INITIALIZING;
     if (!builtin) NtPsNotifyImage(path, 0, m.base, m.size, true);
     drv->started = true;
+    NtWnfDriverStarted(drv);
     drv->next = g_drivers;
     g_drivers = drv;
     return st;

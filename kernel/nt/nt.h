@@ -99,6 +99,9 @@ void      NtDrvBootOptions(void);
  * (no such service or file), STATUS_INVALID_IMAGE_FORMAT,
  * STATUS_PROCEDURE_NOT_FOUND (an import NovaOS lacks: logged by name), or
  * what DriverEntry returned */
+void      NtWnfInit(void);
+void      NtWnfDriverStarted(NtDriver *drv);
+void      NtWnfDriverGone(NtDriver *drv);
 void      NtHardErrorInit(void);
 bool      NtPsReferenceThreadHandle(void *handle, void **object);
 bool      NtPsHardErrorSession(const void *target, UINT32 *session);

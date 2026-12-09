@@ -254,6 +254,7 @@ set(KERNEL_C_SOURCES
     nt/alpc.c
     nt/native_ob.c
     nt/harderror.c
+    nt/wnf.c
     nt/ci.c
     nt/cng.c
     nt/ci_roots.c
