@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """sys_imports.py — what a Windows driver imports that NovaOS does not export yet
 
-    sys_imports.py DRIVER.sys [DRIVER.sys ...] [--all]
+    sys_imports.py DRIVER.sys [DRIVER.sys ...] [--all] [--bundle]
 
 Reads each driver's import directory (PE32+, any subsystem) and compares
 it with the exports NovaOS's kernel gives drivers (kernel/nt/exports.h).
@@ -9,6 +9,9 @@ Prints, per driver, the imports missing by module (with --all, every
 import, the missing ones marked), and a last line counting them; the
 exit status is the number of drivers with something missing.  A driver
 with nothing missing loads as far as its imports go.
+
+With --bundle, account also for exports of the supplied PE files. This
+assumes each dependency passes signature checks and can be loaded.
 """
 import os, re, struct, sys
 
@@ -23,7 +26,7 @@ def exported():
     return have
 
 
-def imports(path):
+def pe_image(path):
     data = open(path, 'rb').read()
     if data[:2] != b'MZ':
         raise ValueError('not a PE file')
@@ -35,7 +38,6 @@ def imports(path):
     magic = struct.unpack_from('<H', data, opt)[0]
     if magic != 0x20B:
         raise ValueError('not a 64-bit image')
-    imp_rva = struct.unpack_from('<I', data, opt + 112 + 8)[0]   # DataDirectory[1]
     secs = []
     for i in range(nsec):
         s = pe + 24 + opt_size + 40 * i
@@ -52,6 +54,15 @@ def imports(path):
         o = off(rva)
         return data[o:data.index(b'\0', o)].decode('ascii', 'replace')
 
+    def directory(index):
+        return struct.unpack_from('<II', data, opt + 112 + 8 * index)
+
+    return data, off, cstr, directory
+
+
+def imports(path):
+    data, off, cstr, directory = pe_image(path)
+    imp_rva, _ = directory(1)
     out = {}
     at = imp_rva
     while imp_rva:
@@ -71,12 +82,76 @@ def imports(path):
     return out
 
 
+def pe_sections(data):
+    pe, = struct.unpack_from('<I', data, 0x3c)
+    section_count, = struct.unpack_from('<H', data, pe + 6)
+    optional_size, = struct.unpack_from('<H', data, pe + 20)
+    for i in range(section_count):
+        section = pe + 24 + optional_size + i * 40
+        virtual_size, rva, raw_size = struct.unpack_from('<III', data, section + 8)
+        flags, = struct.unpack_from('<I', data, section + 36)
+        yield rva, rva + max(virtual_size, raw_size), flags
+
+
+def pe_export_entries(path, *, include_rvas=False):
+    """Return the names and kinds of direct exports, optionally with their RVAs."""
+    data, off, cstr, directory = pe_image(path)
+    export_rva, export_size = directory(0)
+    if not export_rva or export_size < 40:
+        return ({}, {}, {}) if include_rvas else ({}, {})
+    ordinal_base, function_count, name_count, eat, ent, eot = struct.unpack_from(
+        '<6I', data, off(export_rva) + 16
+    )
+    if max(function_count, name_count) > len(data) // 2:
+        raise ValueError('invalid export counts')
+    sections = list(pe_sections(data))
+    ordinals = {}
+    rvas = {}
+    for i in range(function_count):
+        rva = struct.unpack_from('<I', data, off(eat + 4 * i))[0]
+        # The LuceOS driver loader currently rejects forwarded exports.
+        if rva and not export_rva <= rva < export_rva + export_size:
+            for start, end, flags in sections:
+                if start <= rva < end:
+                    ordinals[ordinal_base + i] = 'code' if flags & 0x20000000 else 'data'
+                    rvas[ordinal_base + i] = rva
+                    break
+    names = {}
+    for i in range(name_count):
+        ordinal = struct.unpack_from('<H', data, off(eot + 2 * i))[0]
+        if ordinal >= function_count:
+            raise ValueError('export ordinal outside function table')
+        if ordinal_base + ordinal in ordinals:
+            name, = struct.unpack_from('<I', data, off(ent + 4 * i))
+            names[cstr(name)] = ordinal_base + ordinal
+    return (names, ordinals, rvas) if include_rvas else (names, ordinals)
+
+
+def pe_export_ordinals(path):
+    names, entries = pe_export_entries(path)
+    return names, set(entries)
+
+
+def pe_exports(path):
+    names, ordinals = pe_export_ordinals(path)
+    return set(names) | {f'#{ordinal}' for ordinal in ordinals}
+
+
 def main():
-    args = [a for a in sys.argv[1:] if a != '--all']
+    args = [a for a in sys.argv[1:] if a not in ('--all', '--bundle')]
     if not args:
         sys.exit(__doc__)
     show_all = '--all' in sys.argv
     have = exported()
+    if '--bundle' in sys.argv:
+        for path in args:
+            try:
+                # Built-in modules still resolve through the kernel's exports.
+                mod = os.path.basename(path).lower()
+                if mod not in have:
+                    have[mod] = pe_exports(path)
+            except (OSError, ValueError, struct.error):
+                pass  # The import pass reports the bad or missing image.
     lacking_drivers = 0
     for path in args:
         try:
