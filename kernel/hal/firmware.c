@@ -12,9 +12,17 @@
 
 static const UINT8 *g_smbios;              /* RawSMBIOSData, in the bootloader's pages */
 static UINT32       g_smbios_size;
+static UINT8        g_boot_edid[BOOT_EDID_BYTES];
+
+const UINT8 *FirmwareBootEdid(void)
+{
+    return g_boot_edid[1] == 0xff ? g_boot_edid : NULL;
+}
 
 void FirmwareBootInfo(const BootInfo *info)
 {
+    if (info && info->version >= 8)
+        memcpy(g_boot_edid, info->boot_edid, sizeof(g_boot_edid));
     if (!info || info->version < 4 || !info->smbios_base || info->smbios_size < 8) return;
     g_smbios = PHYS_TO_VIRT(info->smbios_base);
     g_smbios_size = (UINT32)info->smbios_size;

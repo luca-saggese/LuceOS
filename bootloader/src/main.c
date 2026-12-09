@@ -415,7 +415,7 @@ static EFI_STATUS read_file_bytes(EFI_FILE_PROTOCOL *file, UINT64 phys, UINT64 s
 
 /* Read a whole file from the boot volume into EfiLoaderData pages (the
  * kernel never reuses those); physical address and size out */
-static EFI_STATUS read_boot_file(CHAR16 *path, UINT64 *phys_out, UINT64 *size_out)
+static EFI_STATUS read_boot_file(CHAR16 *path, UINT64 max_size, UINT64 *phys_out, UINT64 *size_out)
 {
     EFI_GUID fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs;
@@ -440,6 +440,7 @@ static EFI_STATUS read_boot_file(CHAR16 *path, UINT64 *phys_out, UINT64 *size_ou
     status = file->GetInfo(file, &info_guid, &fi_size, fi);
     if (EFI_ERROR(status)) { file->Close(file); return status; }
     UINT64 size = fi->FileSize, phys = 0;
+    if (!size || size > max_size) { file->Close(file); return EFI_LOAD_ERROR; }
     if (trace_files) log_value("Installer copy: allocating buffer for file bytes", size);
     status = g_bs->AllocatePages(AllocateAnyPages, EfiLoaderData, (size + 4095) / 4096 + 1, &phys);
     if (EFI_ERROR(status)) { file->Close(file); return status; }
@@ -981,7 +982,37 @@ static BOOLEAN gop_linear(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
     return 0;
 }
 
-static void init_framebuffer(BootFramebuffer *fb)
+static void read_gop_edid(EFI_GUID *gop_guid, EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
+                          UINT8 edid[BOOT_EDID_BYTES])
+{
+    EFI_GUID active_guid = { 0xbd8c1056, 0x9f36, 0x44ec, { 0x92, 0xa8, 0xa6, 0x33, 0x7f, 0x81, 0x79, 0x86 } };
+    typedef struct { UINT32 SizeOfEdid; UINT8 *Edid; } ActiveEdid;
+    const UINT8 header[] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+    EFI_LOCATE_HANDLE_BUFFER locate = (EFI_LOCATE_HANDLE_BUFFER)g_bs->LocateHandleBuffer2;
+    EFI_HANDLE *handles = NULL;
+    UINTN count = 0;
+    if (EFI_ERROR(locate(ByProtocol, gop_guid, NULL, &count, &handles))) return;
+    for (UINTN i = 0; i < count; i++) {
+        EFI_GRAPHICS_OUTPUT_PROTOCOL *candidate;
+        ActiveEdid *active;
+        if (EFI_ERROR(g_bs->HandleProtocol(handles[i], gop_guid, (VOID **)&candidate)) ||
+            candidate != gop ||
+            EFI_ERROR(g_bs->HandleProtocol(handles[i], &active_guid, (VOID **)&active)) ||
+            !active || !active->Edid || active->SizeOfEdid < BOOT_EDID_BYTES)
+            continue;
+        UINTN j = 0;
+        while (j < sizeof(header) && active->Edid[j] == header[j]) j++;
+        if (j != sizeof(header)) continue;
+        UINT8 checksum = 0;
+        for (j = 0; j < BOOT_EDID_BYTES; j++) checksum += active->Edid[j];
+        if (checksum) continue;
+        mem_copy(edid, active->Edid, BOOT_EDID_BYTES);
+        break;
+    }
+    g_bs->FreePool(handles);
+}
+
+static void init_framebuffer(BootFramebuffer *fb, UINT8 edid[BOOT_EDID_BYTES])
 {
     EFI_STATUS                    status;
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop;
@@ -1058,6 +1089,8 @@ static void init_framebuffer(BootFramebuffer *fb)
     fb->pixels_per_scanline = gop->Mode->Info->PixelsPerScanLine;
     fb->pixel_format        = (gop->Mode->Info->PixelFormat ==
                                 PixelRedGreenBlueReserved8BitPerColor) ? 1 : 0;
+
+    if (fb->base) read_gop_edid(&gop_guid, gop, edid);
 
     console_printf("Framebuffer: %ux%u stride=%u base=0x%x (%u KiB)\r\n",
                    (UINT64)fb->width, (UINT64)fb->height,
@@ -1273,7 +1306,8 @@ EFI_STATUS __attribute__((ms_abi)) efi_main(
     BootFramebuffer fb;
     mem_zero(&fb, sizeof(fb));
     loader_log("Initializing GOP framebuffer", EFI_SUCCESS);
-    init_framebuffer(&fb);
+    UINT8 boot_edid[BOOT_EDID_BYTES] = { 0 };
+    init_framebuffer(&fb, boot_edid);
     loader_log(fb.base ? "GOP framebuffer ready" : "No usable GOP framebuffer", EFI_SUCCESS);
     boot_screen_begin(&fb);
     if (trace_files) {
@@ -1322,11 +1356,11 @@ EFI_STATUS __attribute__((ms_abi)) efi_main(
             boot_flags |= BOOT_FLAG_LIVE_USB;
             console_printf("Booted from a USB stick\r\n");
         }
-        status = read_boot_file(KERNEL_PATH, &media_kernel, &media_kernel_size);
+        status = read_boot_file(KERNEL_PATH, UINT64_MAX - 4095, &media_kernel, &media_kernel_size);
         if (!EFI_ERROR(status)) {
             loader_log("Reading installation copy of bootloader", EFI_SUCCESS);
             boot_screen_stage("Reading installation copy of bootloader");
-            status = read_boot_file(LOADER_PATH, &media_loader, &media_loader_size);
+            status = read_boot_file(LOADER_PATH, UINT64_MAX - 4095, &media_loader, &media_loader_size);
         }
         if (EFI_ERROR(status)) {
             loader_log("Reading installation files failed", status);
@@ -1425,6 +1459,7 @@ EFI_STATUS __attribute__((ms_abi)) efi_main(
     bi->files_base           = files;
     bi->files_count          = files_count;
     bi->efi_runtime          = (UINT64)(UINTN)g_st->RuntimeServices;
+    mem_copy(bi->boot_edid, boot_edid, sizeof(boot_edid));
 
     /* 9. The kernel entry expects the PHYSICAL address of BootInfo and
      *    derefs it through the physmap itself (PHYSMAP_BASE + phys).  All

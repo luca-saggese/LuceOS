@@ -14,8 +14,9 @@
 #include "../include/types.h"
 #include "../../include/boot_protocol.h"
 
-/* Remember the bootloader's SMBIOS copy.  Call once, at boot. */
+/* Remember the bootloader's SMBIOS and EDID data. Call once at boot. */
 void FirmwareBootInfo(const BootInfo *info);
+const UINT8 *FirmwareBootEdid(void);
 
 /* SYSTEM_FIRMWARE_TABLE_INFORMATION's work: for @provider ('RSMB',
  * 'ACPI', as the multi-character constants Windows uses), @action 0 lists

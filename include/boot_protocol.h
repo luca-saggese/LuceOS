@@ -19,7 +19,8 @@
 
 /* Increment BOOT_PROTOCOL_VERSION when the struct layout changes. */
 #define BOOT_MAGIC            UINT64_C(0x4E4F564100424F4F)   /* "NOVA\0BOO" */
-#define BOOT_PROTOCOL_VERSION 6
+#define BOOT_PROTOCOL_VERSION 8
+#define BOOT_EDID_BYTES 128
 
 /* -----------------------------------------------------------------------
  * Memory map — mirrors UEFI EFI_MEMORY_DESCRIPTOR, but uses our own
@@ -44,6 +45,14 @@ typedef enum {
 #define BOOT_MEM_FLAG_WRITABLE    (1u << 0)
 #define BOOT_MEM_FLAG_EXECUTABLE  (1u << 1)
 #define BOOT_MEM_FLAG_WC          (1u << 2)   /* Write-combining */
+
+typedef struct {
+    uint64_t base;
+    uint64_t size;
+} BootBinary;
+
+enum { BOOT_WDDM_DXGKRNL, BOOT_WDDM_DXGMMS1, BOOT_WDDM_WATCHDOG, BOOT_WDDM_CATALOG, BOOT_WDDM_COUNT };
+#define BOOT_WDDM_BINARY_MAX (16u * 1024u * 1024u)
 
 typedef struct {
     uint64_t     physical_base;  /* First byte of this region (page-aligned) */
@@ -72,7 +81,7 @@ typedef struct {
  * The pointer passed to the kernel entry is the PHYSICAL address; the
  * kernel must account for this before virtual memory is live.
  * ----------------------------------------------------------------------- */
-typedef struct {
+typedef struct BootInfo {
     uint64_t         magic;          /* Must equal BOOT_MAGIC */
     uint32_t         version;        /* Must equal BOOT_PROTOCOL_VERSION */
     uint32_t         _pad0;
@@ -135,6 +144,12 @@ typedef struct {
      * for its variable services (kernel/hal/efi.h).  0 when not booted by
      * UEFI firmware. */
     uint64_t         efi_runtime;
+
+    /* Version 7: optional graphics driver payloads. */
+    BootBinary       wddm[BOOT_WDDM_COUNT];
+
+    /* Version 8: checksum-validated EDID base block of the active GOP. */
+    uint8_t          boot_edid[BOOT_EDID_BYTES];
 } BootInfo;
 
 #define BOOT_FILE_PATH_MAX 232
