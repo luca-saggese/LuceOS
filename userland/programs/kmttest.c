@@ -889,9 +889,9 @@ static int physical(void)
     D3DKMT_CREATECONTEXT cc = {.hDevice = cd.hDevice, .EngineAffinity = 1};
     st = D3DKMTCreateContext(&cc);
     ctx = cc.hContext;
-    check(st == 0 && ctx && cc.pCommandBuffer && cc.CommandBufferSize >= sizeof(UINT),
+    check(st == 0 && ctx && cc.pCommandBuffer && cc.CommandBufferSize >= 2 * sizeof(UINT),
           "create a legacy context with a writable command buffer");
-    if (st || !ctx || !cc.pCommandBuffer || cc.CommandBufferSize < sizeof(UINT)) goto done;
+    if (st || !ctx || !cc.pCommandBuffer || cc.CommandBufferSize < 2 * sizeof(UINT)) goto done;
 
     volatile UINT64 *cpu = NULL;
     UINT64 va;
@@ -899,12 +899,18 @@ static int physical(void)
     check(fence != 0 && cpu, "create a completion fence");
     if (!fence || !cpu) goto done;
 
-    D3DKMT_RENDER r = {.hContext = ctx, .CommandLength = sizeof(UINT)};
-    *(UINT *)cc.pCommandBuffer = 0;
+    D3DKMT_RENDER resize = {.hContext = ctx, .Flags = 1u /* ResizeCommandBuffer */,
+                            .NewCommandBufferSize = cc.CommandBufferSize + sizeof(UINT)};
+    check(D3DKMTRender(&resize) == 0 && resize.pNewCommandBuffer == cc.pCommandBuffer &&
+          resize.NewCommandBufferSize == cc.CommandBufferSize, "return the bounded command capacity on resize");
+    D3DKMT_RENDER r = {.hContext = ctx, .CommandOffset = sizeof(UINT), .CommandLength = 2 * sizeof(UINT)};
+    UINT *command = cc.pCommandBuffer;
+    command[0] = 0;
+    command[1] = 0;
     check(D3DKMTRender(&r) != 0, "the miniport rejects a malformed command");
-    *(UINT *)cc.pCommandBuffer = 0xb01dfaceu;
+    command[1] = 0xb01dfaceu;
     st = D3DKMTRender(&r);
-    check(st == 0, "legacy Render builds and queues physical DMA");
+    check(st == 0, "legacy Render with a command offset builds and queues physical DMA");
     if (!st) {
         st = signal_gpu(ctx, fence, 1);
         check(st == 0, "queue a fence behind physical DMA");

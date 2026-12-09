@@ -1072,26 +1072,39 @@ static UINT32 render_legacy(Proc *q, RenderLegacy *a)
     a->plist = c->legacy.patches ? c->va + plist : 0;
     a->plist_size = c->legacy.patches;
     a->gpu = a->queued = 0;
-    if (a->offset || a->flags || a->history || a->nbroadcast || a->priv || a->priv_size) return ST_NOT_SUPPORTED;
-    if (!a->length || a->length > c->legacy.command_bytes || a->allocations > c->legacy.allocations ||
+    const UINT32 resize = 7u;      /* ResizeCommandBuffer, ResizeAllocationList, ResizePatchLocationList */
+    if ((a->flags & ~resize) || a->history || a->nbroadcast || a->priv || a->priv_size) return ST_NOT_SUPPORTED;
+    if (a->offset > a->length || a->length > c->legacy.command_bytes || a->allocations > c->legacy.allocations ||
         a->patches > c->legacy.patches)
         return ST_INVALID_PARAM;
+    const UINT32 command_bytes = a->length - a->offset;
+    /* The arena already exposes the capacities provided by the miniport. A
+     * resize request returns the actual capacities even if the request exceeds them. */
+    if (!command_bytes) return (a->flags & resize) && !a->allocations && !a->patches ? ST_OK : ST_INVALID_PARAM;
 
-    size_t b = ALIGN_UP((size_t)a->length, 8);
+    size_t b = ALIGN_UP((size_t)command_bytes, 8);
     size_t alloc_bytes = (size_t)a->allocations * sizeof(DxgkLegacyInputAllocation);
     size_t patch_bytes = (size_t)a->patches * sizeof(D3DDDI_PATCHLOCATIONLIST);
     UINT8 *copy = kmalloc(b + alloc_bytes + patch_bytes);
     if (!copy) return ST_NO_MEMORY;
     DxgkLegacyRenderSnapshot snapshot = {
-        .command = copy, .command_bytes = a->length,
+        .command = copy, .command_bytes = command_bytes,
         .allocations = (DxgkLegacyInputAllocation *)(copy + b), .allocation_count = a->allocations,
         .patches = (D3DDDI_PATCHLOCATIONLIST *)(copy + b + alloc_bytes), .patch_count = a->patches,
     };
-    snapshot_context_bytes(c->mem, 0, snapshot.command, a->length);
+    snapshot_context_bytes(c->mem, a->offset, snapshot.command, command_bytes);
     snapshot_context_bytes(c->mem, alist, snapshot.allocations, alloc_bytes);
     snapshot_context_bytes(c->mem, plist, snapshot.patches, patch_bytes);
     UINT32 st = ST_OK;
-    for (UINT32 i = 0; i < snapshot.allocation_count; i++) {
+    for (UINT32 i = 0; i < snapshot.patch_count; i++) {
+        D3DDDI_PATCHLOCATIONLIST *patch = &snapshot.patches[i];
+        if (patch->PatchOffset < a->offset || patch->PatchOffset >= a->length) {
+            st = ST_INVALID_PARAM;
+            break;
+        }
+        patch->PatchOffset -= a->offset;
+    }
+    for (UINT32 i = 0; st == ST_OK && i < snapshot.allocation_count; i++) {
         DxgkLegacyInputAllocation *entry = &snapshot.allocations[i];
         if (!entry->handle && !i) continue;                 /* optional null slot */
         Object *alloc = object(q, entry->handle, K_ALLOC);
