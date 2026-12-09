@@ -666,6 +666,7 @@ UINT32     um_wait_one(UmObject *o, INT64 timeout_100ns);
 void       um_abandon_mutants(UmProcess *p, UmThread *t);
 
 /* um_security.c: tokens, security descriptors, access checks */
+bool       um_token_set_launch_package(UmProcess *process, const char *full, const char *app);
 void       um_security_syscalls_init(void);
 void       um_services_init(void);              /* um_services.c */
 void       um_accounts_syscalls_init(void);     /* um_accounts.c: NtNovaAccount */

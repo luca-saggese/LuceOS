@@ -22,6 +22,7 @@
  * it checks opens with um_access_check_sd.
  */
 #include "um_internal.h"
+#include "../../include/nova_appx_deployment.h"
 #include "../wm/consent.h"
 #include "../ke/probe.h"
 #include "../ke/printf.h"
@@ -79,6 +80,8 @@ typedef struct UmToken {
     UINT32  id, modified;               /* LUIDs */
     bool    write_restricted, sandbox_inert;
     UINT32  elevation;                  /* TokenElevationType: 1 default, 2 full (elevated), 3 limited */
+    char    package_full[NOVA_APPX_FULL_CAP]; /* WIN://SYSAPPID package and relative application */
+    char    package_app[64];
 } UmToken;
 
 static const UINT8 g_user_sid[] = {                     /* S-1-5-21-1000-2000-3000-1001 */
@@ -257,6 +260,67 @@ static UmObject *token_new(const UmToken *from)
     o->destroy = token_destroy;
     o->free_unlocked = true;
     return o;
+}
+
+/* A child has a separate package identity from its creator. Only process
+ * creation may add an identity, and only from a registered package. */
+static UmObject *token_for_package(UmObject *token, const char *full, const char *app)
+{
+    if (!token || token->type != UO_TOKEN) return NULL;
+    const UmToken *old = token->ptr;
+    if (!strcmp(old->package_full, full) && !strcmp(old->package_app, app)) return um_ob_ref(token);
+    UmObject *copy = token_new(old);
+    if (copy) {
+        UmToken *data = copy->ptr;
+        strncpy(data->package_full, full, sizeof(data->package_full) - 1);
+        data->package_full[sizeof(data->package_full) - 1] = 0;
+        strncpy(data->package_app, app, sizeof(data->package_app) - 1);
+        data->package_app[sizeof(data->package_app) - 1] = 0;
+    }
+    return copy;
+}
+
+bool um_token_set_launch_package(UmProcess *process, const char *full, const char *app)
+{
+    if (!process->token) return !full[0];
+    UmObject *copy = token_for_package(process->token, full, app);
+    if (!copy) return false;
+    um_ob_unref(process->token);
+    process->token = copy;
+    return true;
+}
+
+NT_API void nt_PsQueryProcessAttributesByToken(const UmObject *token, UINT8 *has_app_id, UINT8 *packaged)
+{
+    const UmToken *data = token && token->type == UO_TOKEN ? token->ptr : NULL;
+    bool has_identity = data && data->package_full[0];
+    if (has_app_id) *has_app_id = has_identity;
+    if (packaged) *packaged = has_identity;
+}
+
+static void package_copy(NT_WCHAR *out, const char *in, size_t chars)
+{
+    for (size_t i = 0; i < chars; i++) out[i] = (UINT8)in[i];
+}
+
+NT_API NT_STATUS nt_RtlQueryPackageIdentity(const UmObject *token, NT_WCHAR *full, UINT64 *full_bytes,
+                                           NT_WCHAR *app, UINT64 *app_bytes, UINT8 *packaged)
+{
+    if (!token || token->type != UO_TOKEN || !full || !full_bytes || (app && !app_bytes))
+        return NT_STATUS_INVALID_PARAMETER;
+    const UmToken *data = token->ptr;
+    if (!data->package_full[0]) return STATUS_NOT_FOUND;
+    size_t full_chars = strlen(data->package_full) + 1, app_chars = strlen(data->package_app) + 1;
+    if (*full_bytes < full_chars * sizeof(*full) || (app && *app_bytes < app_chars * sizeof(*app)))
+        return (NT_STATUS)0x80000005; /* STATUS_BUFFER_OVERFLOW */
+    package_copy(full, data->package_full, full_chars);
+    *full_bytes = full_chars * sizeof(*full);
+    if (app) {
+        package_copy(app, data->package_app, app_chars);
+        *app_bytes = app_chars * sizeof(*app);
+    }
+    if (packaged) *packaged = 1;
+    return NT_STATUS_SUCCESS;
 }
 
 static void sid_set(SidAttr *s, const UINT8 *sid, UINT32 attrs)
@@ -529,10 +593,18 @@ UINT32 um_set_process_token(UmProcess *p, UINT64 buf, UINT64 len)
         return ST_ACCESS_DENIED;
     }
     IrqState s = ob_lock();
-    UmObject *old = p->token;
-    p->token = t;                                              /* (takes our reference) */
+    UmObject *identity = um_ob_ref(p->token);
     ob_unlock(s);
-    if (old) um_ob_unref(old);
+    const UmToken *base = identity ? identity->ptr : NULL;
+    UmObject *replacement = token_for_package(t, base ? base->package_full : "", base ? base->package_app : "");
+    um_ob_unref(t);
+    um_ob_unref(identity);
+    if (!replacement) return ST_NO_MEMORY;
+    s = ob_lock();
+    UmObject *old = p->token;
+    p->token = replacement;
+    ob_unlock(s);
+    um_ob_unref(old);
     return ST_SUCCESS;
 }
 

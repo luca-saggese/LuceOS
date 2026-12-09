@@ -593,9 +593,10 @@ bool um_registry_query_key(const char *path, UmRegKeyInfo *info)
  * key itself is missing. */
 int um_registry_enum_key(const char *path, UINT32 index, UINT16 *name, int cap, UINT64 *wtime)
 {
-    UINT16 w[256];
+    UINT16 w[640];
     UINT32 n = 0;
-    for (; path[n] && n < 255; n++) w[n] = (UINT8)path[n];
+    for (; n < sizeof(w) / sizeof(w[0]) && path[n]; n++) w[n] = (UINT8)path[n];
+    if (path[n]) return -2;
     int len = -2;
     um_lock_shared(&g_reg);
     RegKey *k = NULL;

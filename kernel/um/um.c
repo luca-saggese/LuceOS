@@ -1836,6 +1836,55 @@ static bool appx_path_equal(const char *a, const char *b)
     return !*a && !*b;
 }
 
+static bool launch_package_identity(UmProcess *process, const char *image)
+{
+    static const char prefix[] = NOVA_APPX_STAGE_ROOT "\\";
+    char full[NOVA_APPX_FULL_CAP] = "", app[64] = "";
+    char root[RAMFS_PATH_MAX], key[640], sid[80], ready[4];
+    UINT32 rid = um_token_rid(process->token);
+    if (!rid || strlen(image) < sizeof(prefix)) return um_token_set_launch_package(process, full, app);
+    memcpy(root, image, sizeof(prefix) - 1);
+    root[sizeof(prefix) - 1] = 0;
+    if (!appx_path_equal(root, prefix)) return um_token_set_launch_package(process, full, app);
+    const char *name = image + sizeof(prefix) - 1;
+    const char *relative = strchr(name, '\\');
+    if (!relative || relative == name || (size_t)(relative - name) >= sizeof(full))
+        return um_token_set_launch_package(process, full, app);
+    memcpy(full, name, (size_t)(relative - name));
+    um_account_sid_string(rid, sid, sizeof(sid));
+    ksnprintf(key, sizeof(key), PKG_REPO "\\Packages\\%s\\Owners\\%s\\Dependencies", full, sid);
+    bool owned = um_registry_get_sz(key, "Ready", ready, sizeof(ready)) && !strcmp(ready, "1");
+    ksnprintf(key, sizeof(key), PKG_REPO "\\Packages\\%s", full);
+    if (!owned || !um_registry_get_sz(key, "Path", root, sizeof(root)) || strlen(root) != (size_t)(relative - image))
+        return um_token_set_launch_package(process, "", "");
+    char folder[RAMFS_PATH_MAX];
+    memcpy(folder, image, (size_t)(relative - image));
+    folder[relative - image] = 0;
+    if (!appx_path_equal(folder, root)) return um_token_set_launch_package(process, "", "");
+
+    ksnprintf(key, sizeof(key), "User\\%s\\" NOVA_APPX_USER_REPO "\\Packages\\%s\\Applications", sid, full);
+    for (UINT32 i = 0;; i++) {
+        UINT16 id[sizeof(app)];
+        int length = um_registry_enum_key(key, i, id, sizeof(app) - 1, NULL);
+        if (length < 0) break;
+        if (!length || (size_t)length >= sizeof(app)) continue;
+        bool ascii = true;
+        for (int j = 0; j < length; j++) {
+            if (id[j] > 0x7f) { ascii = false; break; }
+            app[j] = (char)id[j];
+        }
+        app[length] = 0;
+        if (ascii) {
+            char member[640], executable[RAMFS_PATH_MAX];
+            ksnprintf(member, sizeof(member), "%s\\%s", key, app);
+            if (um_registry_get_sz(member, "Executable", executable, sizeof(executable)) &&
+                appx_path_equal(relative + 1, executable)) break;
+        }
+        app[0] = 0;
+    }
+    return um_token_set_launch_package(process, full, app);
+}
+
 bool UmAppxGraphUses(const char *path)
 {
     bool used = false;
@@ -3416,6 +3465,7 @@ UmProcess *um_spawn_finish(UmProcess *p, RamNode *exe, const char *cmdline, cons
     char image_path[RAMFS_PATH_MAX], cwd_path[RAMFS_PATH_MAX];
     RamfsPath(exe, image_path, sizeof(image_path));
     memcpy(p->image_path, image_path, sizeof(p->image_path));
+    if (!launch_package_identity(p, image_path)) { destroy(p); ksnprintf(err, err_cap, "Out of memory"); return NULL; }
     RamfsPath(p->cwd, cwd_path, sizeof(cwd_path));
     int cl = (int)strlen(cwd_path);
     if (cl && cwd_path[cl - 1] != '\\' && cl < (int)sizeof(cwd_path) - 1) { cwd_path[cl] = '\\'; cwd_path[cl + 1] = 0; }
