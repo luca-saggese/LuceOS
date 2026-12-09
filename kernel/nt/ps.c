@@ -18,6 +18,7 @@
  * NtSysThread, registered processes and I/O objects.
  */
 #include "nt.h"
+#include "native_ob.h"
 #include "ntapi.h"
 #include "driver_trace.h"
 #include "../ke/printf.h"
@@ -341,7 +342,11 @@ NT_API char nt_ExGetPreviousMode(void) { return UmCurrentThread() != NULL; }
 NT_API NTSTATUS nt_ObReferenceObjectByHandle(void *Handle, UINT32 DesiredAccess, void *ObjectType, char AccessMode,
                                              void **Object, void *HandleInformation)
 {
-    (void)DesiredAccess; (void)ObjectType; (void)AccessMode; (void)HandleInformation;
+    (void)HandleInformation;
+    if (!Object) return NT_STATUS_INVALID_PARAMETER;
+    *Object = NULL;
+    NT_STATUS native = NtNativeObReferenceHandle(Handle, DesiredAccess, ObjectType, AccessMode, Object);
+    if (native != NT_STATUS_INVALID_HANDLE) return native;
     NtSysThread *st = as_systhread(Handle);
     if (!st) return STATUS_INVALID_HANDLE;
     IrqState s = spin_lock_irqsave(&g_sys_lock);
@@ -370,7 +375,7 @@ bool NtPsHandleClose(void *Handle)
 
 NT_API void nt_ObfReferenceObject(void *Object)
 {
-    if (process_ref(Object, true) || NtIoReferenceObject(Object)) return;
+    if (NtNativeObReference(Object, true) || process_ref(Object, true) || NtIoReferenceObject(Object)) return;
     NtSysThread *st = as_systhread(Object);
     if (!st) return;
     IrqState s = spin_lock_irqsave(&g_sys_lock);
@@ -380,7 +385,7 @@ NT_API void nt_ObfReferenceObject(void *Object)
 
 NT_API void nt_ObfDereferenceObject(void *Object)
 {
-    if (process_ref(Object, false) || NtIoDereferenceObject(Object)) return;
+    if (NtNativeObReference(Object, false) || process_ref(Object, false) || NtIoDereferenceObject(Object)) return;
     NtSysThread *st = as_systhread(Object);
     if (!st) return;
     IrqState s = spin_lock_irqsave(&g_sys_lock);
@@ -426,7 +431,8 @@ bool NtObHandleClose(void *handle)
 NT_API NTSTATUS nt_ObOpenObjectByPointer(void *object, UINT32 attributes, void *access_state, UINT32 access,
                                          void *type, char mode, void **handle)
 {
-    (void)attributes; (void)access_state; (void)access; (void)type; (void)mode;
+    NT_STATUS status = NtNativeObOpenPointer(object, attributes, access_state, access, type, mode, handle);
+    if (status != NT_STATUS_INVALID_HANDLE) return status;
     if (!object || !handle) return STATUS_INVALID_PARAMETER;
     NtObHandle *h = kzalloc(sizeof(*h));
     if (!h) return STATUS_INSUFFICIENT_RESOURCES;
@@ -472,7 +478,8 @@ NT_API NT_KEVENT *nt_IoCreateNotificationEvent(NT_UNICODE_STRING *name, void **h
 
 NT_API NTSTATUS nt_ObReferenceObjectByPointer(void *object, UINT32 access, void *type, char mode)
 {
-    (void)access; (void)type; (void)mode;
+    NT_STATUS status = NtNativeObReferencePointer(object, access, type, mode);
+    if (status != NT_STATUS_INVALID_HANDLE) return status;
     if (!object) return STATUS_INVALID_PARAMETER;
     nt_ObfReferenceObject(object);
     return STATUS_SUCCESS;

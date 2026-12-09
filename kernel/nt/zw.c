@@ -17,6 +17,7 @@
  * ZwClose frees whichever kind of handle it is given.
  */
 #include "alpc.h"
+#include "native_ob.h"
 #include "nt.h"
 #include "../ke/printf.h"
 #include "../lib/string.h"
@@ -853,6 +854,7 @@ NT_API NTSTATUS nt_ZwPowerInformation(UINT32 level, const void *in, UINT32 in_le
 NT_API NTSTATUS nt_ZwClose(ZwObject *o)
 {
     if (NtAlpcCloseHandle(o)) return NT_STATUS_SUCCESS;
+    if (NtNativeObClose(o)) return NT_STATUS_SUCCESS;
     if (NtPsHandleClose(o)) return NT_STATUS_SUCCESS;   /* a system-thread handle (ps.c) */
     if (!o || o->magic != ZW_MAGIC) return NT_STATUS_INVALID_HANDLE;
     if (o->kind == ZW_FILE && o->node) { FsLock(); RamfsUnpin(o->node); FsUnlock(); }
