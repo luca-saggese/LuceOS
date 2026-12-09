@@ -726,6 +726,8 @@ void WmInputRun(void *arg)
     bool   signed_in = false;                   /* the first sign-in happened */
     UINT64 last_frame_tick = 0;
     UINT64 trace_at = tracing ? sched_ticks() + 500 : 0;
+    UINT64 graphics_start[DISPLAY_STATS];
+    if (tracing) DisplayStats(graphics_start);
     bool trace_shell = false;
     bool trace_f10_down = false;
     for (;;) {
@@ -954,6 +956,13 @@ void WmInputRun(void *arg)
             kprintf("[DESKTOP TRACE] After 5 s: %d windows, shell %u, Ring 3 frame accepted %u, pending draw %u, basic graphics %u\n",
                     WmWindowCount(), (unsigned)UmDesktopShellVisible(), (unsigned)UmWmDisplayActive(),
                     (unsigned)WmNeedsRedraw(), (unsigned)DesktopBasicGraphics());
+            UINT64 stats[DISPLAY_STATS];
+            DisplayStats(stats);
+            kprintf("[DESKTOP GRAPHICS] after 5 s: output=%s CPU screen copy=%llu bytes, virtio upload=%llu bytes, virtio direct=%llu frames\n",
+                    DisplayDriverName(),
+                    (unsigned long long)(stats[DISPLAY_STAT_SCREEN] - graphics_start[DISPLAY_STAT_SCREEN]),
+                    (unsigned long long)(stats[DISPLAY_STAT_TO_HOST_2D] - graphics_start[DISPLAY_STAT_TO_HOST_2D]),
+                    (unsigned long long)(stats[DISPLAY_STAT_DIRECT_FRAMES] - graphics_start[DISPLAY_STAT_DIRECT_FRAMES]));
         }
         if (WmNeedsRedraw() && !UmWmDisplayActive() &&
             (!DesktopBasicGraphics() || now - last_frame_tick >= 4)

@@ -2064,10 +2064,14 @@ static UINT64 scene_present(UmProcess *p, const NovaWmScenePresentRequest *r, UI
             scene_discard_photos();
             g_scene_welcome.scene = 0;
             g_scene_store.scene = 0;
-            if (!g_scene_active)
+            if (!g_scene_active) {
                 kprintf("[WM SCENE] Ring 3 presenter PID %u generation %llu %ux%u scale %u\n",
                         p->pid, (unsigned long long)grant.generation,
                         live.mode.width, live.mode.height, live.mode.scale);
+                kprintf("[DESKTOP GRAPHICS] scene rasterizer=CPU output=%s presentation=%s\n",
+                        DisplayDriverName(), !ram_output ? "CPU framebuffer copy" :
+                        fenced ? "fenced virtio transfer" : "virtio upload");
+            }
             g_scene_active = true;
             g_scene_recovery_session = 0;
             g_warmed = true;
