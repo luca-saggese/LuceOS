@@ -8,6 +8,7 @@
 #include "nt.h"
 #include "../ke/printf.h"
 #include "../lib/string.h"
+#include "../fs/ntfs_upcase.h"
 #include "../mm/vmm.h"
 #include "../arch/x86_64/apic.h"
 #include "../hal/pci.h"
@@ -187,6 +188,20 @@ NT_API void nt_RtlCopyUnicodeString(NT_UNICODE_STRING *dst, const NT_UNICODE_STR
     if (n + 2 <= dst->MaximumLength) dst->Buffer[n / 2] = 0;
 }
 
+NT_API UINT8 nt_RtlCreateUnicodeString(NT_UNICODE_STRING *dst, const NT_WCHAR *source)
+{
+    if (!source) return 0;
+    UINT32 length = 0;
+    while (length <= 0x7ffe && source[length]) length++;
+    if (length > 0x7ffe) return 0;
+    UINT32 bytes = (length + 1) * sizeof(NT_WCHAR);
+    NT_WCHAR *buffer = kmalloc(bytes);
+    if (!buffer) return 0;
+    memcpy(buffer, source, bytes);
+    *dst = (NT_UNICODE_STRING){bytes - sizeof(NT_WCHAR), bytes, buffer};
+    return 1;
+}
+
 NT_API UINT64 nt_RtlCompareMemory(const void *a, const void *b, UINT64 n)
 {
     UINT64 i = 0;
@@ -205,6 +220,49 @@ NT_API UINT64 nt_wcslen(const NT_WCHAR *s)
     UINT64 n = 0;
     while (s[n]) n++;
     return n;
+}
+
+NT_API UINT64 nt_wcsnlen(const NT_WCHAR *s, UINT64 limit)
+{
+    UINT64 n = 0;
+    while (n < limit && s[n]) n++;
+    return n;
+}
+
+NT_API int nt_wcsncmp(const NT_WCHAR *a, const NT_WCHAR *b, UINT64 limit)
+{
+    while (limit--) {
+        int diff = (int)*a - (int)*b;
+        if (diff || !*a) return diff;
+        a++;
+        b++;
+    }
+    return 0;
+}
+
+NT_API int nt_wcscmp(const NT_WCHAR *a, const NT_WCHAR *b)
+{
+    return nt_wcsncmp(a, b, UINT64_MAX);
+}
+
+NT_API INT8 nt_RtlFindLeastSignificantBit(UINT64 set)
+{
+    return set ? (INT8)__builtin_ctzll(set) : -1;
+}
+
+NT_API INT8 nt_RtlFindMostSignificantBit(UINT64 set)
+{
+    return set ? (INT8)(63 - __builtin_clzll(set)) : -1;
+}
+
+NT_API UINT32 nt_RtlNumberOfSetBitsUlongPtr(UINT64 set)
+{
+    return (UINT32)__builtin_popcountll(set);
+}
+
+NT_API void nt_RtlCopyLuid(void *destination, const void *source)
+{
+    memcpy(destination, source, sizeof(UINT64));
 }
 
 NT_API int nt_strncmp(const char *a, const char *b, UINT64 n)
@@ -307,6 +365,36 @@ typedef struct _NT_ANSI_STRING {
     char          *Buffer;
 } NT_ANSI_STRING;
 
+/* The system ANSI code page is single-byte (Windows-1252). */
+UINT8 nt_NlsMbCodePageTag;
+
+NT_API UINT32 nt_RtlxAnsiStringToUnicodeSize(const NT_ANSI_STRING *source)
+{
+    return ((UINT32)source->Length + 1) * sizeof(NT_WCHAR);
+}
+
+static UINT8 rtl_ansi_upper(UINT8 c)
+{
+    if ((c >= 'a' && c <= 'z') || (c >= 0xe0 && c <= 0xfe && c != 0xf7)) return c - 0x20;
+    switch (c) {
+    case 0x9a: return 0x8a;
+    case 0x9c: return 0x8c;
+    case 0x9e: return 0x8e;
+    case 0xff: return 0x9f;
+    default: return c;
+    }
+}
+
+NT_API UINT8 nt_RtlEqualString(const NT_ANSI_STRING *a, const NT_ANSI_STRING *b, UINT8 insensitive)
+{
+    if (a->Length != b->Length) return 0;
+    for (UINT16 i = 0; i < a->Length; ++i) {
+        UINT8 left = (UINT8)a->Buffer[i], right = (UINT8)b->Buffer[i];
+        if (left != right && (!insensitive || rtl_ansi_upper(left) != rtl_ansi_upper(right))) return 0;
+    }
+    return 1;
+}
+
 NT_API void nt_RtlInitAnsiString(NT_ANSI_STRING *a, const char *s)
 {
     UINT32 n = 0;
@@ -318,6 +406,15 @@ NT_API void nt_RtlInitAnsiString(NT_ANSI_STRING *a, const char *s)
 }
 
 NT_API void nt_RtlInitString(NT_ANSI_STRING *a, const char *s) { nt_RtlInitAnsiString(a, s); }
+
+NT_API NTSTATUS nt_RtlAppendStringToString(NT_ANSI_STRING *dst, const NT_ANSI_STRING *src)
+{
+    UINT32 length = dst->Length + src->Length;
+    if (length > dst->MaximumLength) return STATUS_BUFFER_TOO_SMALL;
+    if (src->Length) memmove(dst->Buffer + dst->Length, src->Buffer, src->Length);
+    dst->Length = (UINT16)length;
+    return STATUS_SUCCESS;
+}
 
 NT_API NTSTATUS nt_RtlAnsiStringToUnicodeString(NT_UNICODE_STRING *u, const NT_ANSI_STRING *a, UINT8 alloc)
 {
@@ -377,6 +474,53 @@ NT_API NTSTATUS nt_RtlAppendUnicodeStringToString(NT_UNICODE_STRING *dst, const 
     memmove((UINT8 *)dst->Buffer + dst->Length, src->Buffer, src->Length);
     dst->Length = (unsigned short)(dst->Length + src->Length);
     if (dst->Length + 2 <= dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
+    return STATUS_SUCCESS;
+}
+
+static NT_WCHAR rtl_unicode_upper(NT_WCHAR ch)
+{
+    unsigned lo = 0, hi = sizeof(g_ntfs_upcase) / sizeof(g_ntfs_upcase[0]);
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (ch < g_ntfs_upcase[mid].first) hi = mid;
+        else if (ch > g_ntfs_upcase[mid].last) lo = mid + 1;
+        else {
+            if ((ch - g_ntfs_upcase[mid].first) % g_ntfs_upcase[mid].stride == 0)
+                return (NT_WCHAR)(ch + g_ntfs_upcase[mid].delta);
+            return ch;
+        }
+    }
+    return ch;
+}
+
+NT_API NTSTATUS nt_RtlUpcaseUnicodeString(NT_UNICODE_STRING *dst, const NT_UNICODE_STRING *src, UINT8 allocate)
+{
+    UINT16 length = src->Length;
+    const NT_WCHAR *source = src->Buffer;
+    if (allocate) {
+        dst->MaximumLength = length;
+        dst->Buffer = kmalloc(length ? length : sizeof(NT_WCHAR));
+        if (!dst->Buffer) return STATUS_NO_MEMORY;
+    } else if (length > dst->MaximumLength) {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    for (unsigned i = 0; i < length / sizeof(NT_WCHAR); ++i)
+        dst->Buffer[i] = rtl_unicode_upper(source[i]);
+    dst->Length = length;
+    return STATUS_SUCCESS;
+}
+
+NT_API NTSTATUS nt_RtlHashUnicodeString(const NT_UNICODE_STRING *str, UINT8 insensitive, UINT32 algorithm, UINT32 *hash)
+{
+    if (!str || !hash) return STATUS_INVALID_PARAMETER;
+    *hash = 0;
+    if (algorithm > 1) return STATUS_INVALID_PARAMETER;
+    UINT32 value = 0;
+    for (unsigned i = 0; i < str->Length / sizeof(NT_WCHAR); ++i) {
+        NT_WCHAR ch = str->Buffer[i];
+        value = value * 65599u + (insensitive ? rtl_unicode_upper(ch) : ch);
+    }
+    *hash = value;
     return STATUS_SUCCESS;
 }
 
@@ -794,6 +938,14 @@ NT_API NTSTATUS nt_RtlCreateRegistryKey(UINT32 relative, const NT_WCHAR *path)
     return um_registry_create_key(p) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
+NT_API NTSTATUS nt_RtlCheckRegistryKey(UINT32 relative, const NT_WCHAR *path)
+{
+    char name[256];
+    NTSTATUS status = rtl_reg_path(relative, path, name, sizeof(name));
+    if (!NT_SUCCESS(status)) return status;
+    return um_registry_key_exists(name) ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
 /* RtlWriteRegistryValue: the key is created if need be */
 NT_API NTSTATUS nt_RtlWriteRegistryValue(UINT32 relative, const NT_WCHAR *path, const NT_WCHAR *name,
                                          UINT32 type, void *data, UINT32 len)
@@ -1014,6 +1166,14 @@ NT_API UINT8 nt_RtlTestBit(NT_RTL_BITMAP *bm, UINT32 i)
 NT_API void nt_RtlClearAllBits(NT_RTL_BITMAP *bm)
 {
     if (bm->Size) memset(bm->Buffer, 0, ((UINT64)bm->Size + 31) / 32 * sizeof(*bm->Buffer));
+}
+
+NT_API UINT32 nt_RtlNumberOfClearBits(const NT_RTL_BITMAP *bm)
+{
+    UINT32 words = bm->Size / 32, tail = bm->Size % 32, set = 0;
+    for (UINT32 i = 0; i < words; i++) set += (UINT32)__builtin_popcount(bm->Buffer[i]);
+    if (tail) set += (UINT32)__builtin_popcount(bm->Buffer[words] & ((1u << tail) - 1));
+    return bm->Size - set;
 }
 
 static void bitmap_range(NT_RTL_BITMAP *bm, UINT32 start, UINT32 count, bool set)
