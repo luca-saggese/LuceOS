@@ -619,6 +619,7 @@ typedef struct {
 typedef struct { unsigned int NumberOfPte, PhysicalAdapterIndex; } DXGKARG_GETROOTPAGETABLESIZE;
 
 #define DXGK_OPERATION_TRANSFER           0
+#define DXGK_OPERATION_FILL               1
 #define DXGK_OPERATION_MAP_APERTURE       5
 #define DXGK_OPERATION_UNMAP_APERTURE     6
 #define DXGK_OPERATION_UPDATE_PAGE_TABLE 11
@@ -661,6 +662,16 @@ typedef struct {
 } DXGK_BUILDPAGINGBUFFER_TRANSFER;
 
 typedef struct {
+    void *hAllocation;
+    unsigned long long FillSize;
+    unsigned int FillPattern;
+    struct {
+        unsigned int SegmentId;
+        DXGK_PHYSICAL_ADDRESS SegmentAddress;
+    } Destination;
+} DXGK_BUILDPAGINGBUFFER_FILL;
+
+typedef struct {
     void *hDevice, *hAllocation;
     unsigned int SegmentId;
     unsigned long long OffsetInPages, NumberOfPages;
@@ -677,6 +688,7 @@ typedef struct {
 
 _Static_assert(sizeof(DXGK_TRANSFERLOCATION) == 16 &&
                sizeof(DXGK_BUILDPAGINGBUFFER_TRANSFER) == 64 &&
+               sizeof(DXGK_BUILDPAGINGBUFFER_FILL) == 40 &&
                sizeof(DXGK_BUILDPAGINGBUFFER_MAPAPERTURE) == 56 &&
                sizeof(DXGK_BUILDPAGINGBUFFER_UNMAPAPERTURE) == 48, "WDDM 1.x paging DDI layouts");
 
@@ -689,6 +701,7 @@ typedef struct {
     unsigned int MultipassOffset;
     union {
         DXGK_BUILDPAGINGBUFFER_TRANSFER        Transfer;
+        DXGK_BUILDPAGINGBUFFER_FILL            Fill;
         DXGK_BUILDPAGINGBUFFER_MAPAPERTURE     MapApertureSegment;
         DXGK_BUILDPAGINGBUFFER_UNMAPAPERTURE   UnmapApertureSegment;
         DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE UpdatePageTable;

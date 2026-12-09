@@ -7,7 +7,7 @@
 
 typedef NT_STATUS (NT_API *DxgkBuildPagingDdi)(void *ctx, DXGKARG_BUILDPAGINGBUFFER *args);
 
-/* Prepare one WDDM 1.x transfer or aperture operation. The caller holds
+/* Prepare one WDDM 1.x fill, transfer or aperture operation. The caller holds
  * the adapter lock and owns the paging buffers and the allocations/MDLs
  * through packet retirement. The DMA buffer base is page aligned. Each input
  * cursor points at the next free byte and its size is the remaining capacity.

@@ -40,6 +40,17 @@ static bool valid_operation(const DxgkLegacyMemory *mem, const DXGKARG_BUILDPAGI
                transfer_location(mem, &p->Source, p->TransferOffset, p->MdlOffset, bytes) &&
                transfer_location(mem, &p->Destination, p->TransferOffset, p->MdlOffset, bytes);
     }
+    case DXGK_OPERATION_FILL: {
+        const DXGK_BUILDPAGINGBUFFER_FILL *p = &op->Fill;
+        UINT32 id = p->Destination.SegmentId;
+        if (!p->hAllocation || !id || id > mem->count || !p->FillSize || (p->FillSize & 3))
+            return false;
+        const DxgkLegacySegment *seg = &mem->segments[id - 1];
+        UINT64 addr = p->Destination.SegmentAddress;
+        if (addr < seg->gpu_base || (addr & 3)) return false;
+        UINT64 offset = addr - seg->gpu_base;
+        return offset <= seg->size && p->FillSize <= seg->size - offset;
+    }
     case DXGK_OPERATION_MAP_APERTURE: {
         const DXGK_BUILDPAGINGBUFFER_MAPAPERTURE *p = &op->MapApertureSegment;
         return !op->MultipassOffset && aperture_contains(mem, p->SegmentId, p->OffsetInPages, p->NumberOfPages) &&
