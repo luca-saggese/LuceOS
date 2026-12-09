@@ -19,8 +19,8 @@
  *     required; nothing moves before PoFxStartDevicePowerManagement;
  *   - when a component's last activation reference goes it gets the idle
  *     condition callback, and once the driver completes that
- *     (PoFxCompleteIdleCondition) it is moved to its deepest F-state
- *     (PoFxCompleteIdleState ends each move);
+ *     (PoFxCompleteIdleCondition) it is moved to the F-state allowed by
+ *     its current latency and residency hints (PoFxCompleteIdleState ends each move);
  *   - when every component is idle for the device's idle timeout
  *     (PoFxSetDeviceIdleTimeout; none by default), device power is not
  *     required: the driver may ask for a D-IRP to Dx, and completes the
@@ -34,14 +34,15 @@
  *     only has to be told).
  * The device and F-state callbacks are made from the "nt-power" thread at
  * PASSIVE_LEVEL, one at a time per device; condition callbacks from the
- * caller where they need nothing else.  The F-state taken is the deepest
- * the component describes (NovaOS has no latency tolerances to weigh);
+ * caller where they need nothing else. A component can enter an F-state
+ * while another component still needs the device powered;
  * directed power-down (Modern Standby's DFx) is never asked for.
  */
 #include "nt.h"
 #include "ntapi.h"
 #include "../hal/aml.h"
 #include "../ke/irql.h"
+#include "../ke/idle.h"
 #include "../ke/printf.h"
 #include "../ke/scheduler.h"
 #include "../ke/spinlock.h"
@@ -52,14 +53,26 @@ typedef void (NT_API *PoFxCondition)(void *ctx, UINT32 component);
 typedef void (NT_API *PoFxIdleState)(void *ctx, UINT32 component, UINT32 state);
 typedef void (NT_API *PoFxDevicePower)(void *ctx);
 
-#define MAX_COMPONENTS 32
 #define PO_FX_FLAG_BLOCKING 0x1
+#define PO_FX_UNKNOWN_TIME UINT64_MAX
+
+/* Windows x64 PO_FX_COMPONENT_IDLE_STATE. Selection uses times in 100 ns units. */
+typedef struct {
+    UINT64 latency, residency;
+    UINT32 nominal_power;
+} FxIdleState;
+
+_Static_assert(sizeof(FxIdleState) == 24, "PO_FX_COMPONENT_IDLE_STATE x64");
 
 typedef struct {
     int    refs;                                /* activation references */
     bool   active;                              /* in the active condition (as the driver was told) */
     bool   idling;                              /* told it is idle; PoFxCompleteIdleCondition not yet */
-    UINT32 fstate, deepest;                     /* its F-state now, and the deepest it has */
+    UINT32 fstate, state_count;
+    UINT32 target_state;
+    bool   select_pending;
+    UINT64 latency, residency;
+    const FxIdleState *states;                 /* owned copy in the registration */
 } FxComponent;
 
 enum { FX_NONE, FX_REQUIRED, FX_NOT_REQUIRED, FX_STATE };      /* the callback whose completion is awaited */
@@ -73,9 +86,9 @@ typedef struct NtPoFx {
     PoFxDevicePower   required, not_required;
     void             *ctx;                      /* DeviceContext */
     UINT32            count;
-    FxComponent       c[MAX_COMPONENTS];
     bool              started;                  /* PoFxStartDevicePowerManagement */
     bool              powered;                  /* device power required */
+    bool              has_dependencies;
     bool              gone;                     /* unregistered: the power thread frees it */
     int               pending;                  /* FX_* */
     UINT32            pending_component, pending_state;
@@ -83,6 +96,7 @@ typedef struct NtPoFx {
     UINT64            timeout;                  /* idle ticks before device power is not required */
     NT_KEVENT         changed;                  /* a component went active (PO_FX_FLAG_BLOCKING waits) */
     KSpinLock         lock;
+    FxComponent       c[];
 } NtPoFx;
 
 static NtPoFx   *g_fx;                          /* registered devices */
@@ -95,6 +109,33 @@ NT_API void nt_PoFxCompleteIdleState(NtPoFx *h, UINT32 c);
 NT_API void nt_PoFxReportDevicePoweredOn(NtPoFx *h);
 NT_API void nt_PoFxCompleteDevicePowerNotRequired(NtPoFx *h);
 
+NT_API void nt_PoNotifyVSyncChange(UINT8 enabled)
+{
+    IdleSetDisplayVSync(enabled != 0);
+}
+
+NT_API NTSTATUS nt_PoFxPowerControl(NtPoFx *h, const NT_GUID *code,
+                                  const void *input, size_t input_size,
+                                  void *output, size_t output_size, size_t *written)
+{
+    (void)written;
+    if (!code || (input_size && !input) || (output_size && !output))
+        return NT_STATUS_INVALID_PARAMETER;
+
+    IrqState s = spin_lock_irqsave(&g_fx_lock);
+    NtPoFx *device = g_fx;
+    while (device && device != h) device = device->next;
+    bool registered = false;
+    if (device) {
+        IrqState device_state = spin_lock_irqsave(&device->lock);
+        registered = !device->gone;
+        spin_unlock_irqrestore(&device->lock, device_state);
+    }
+    spin_unlock_irqrestore(&g_fx_lock, s);
+    /* The platform has no PEP that can accept the device-specific request. */
+    return registered ? NT_STATUS_NOT_IMPLEMENTED : NT_STATUS_INVALID_HANDLE;
+}
+
 /* PO_FX_DEVICE (x64): V1 is Version, ComponentCount, the six callbacks at
  * 8, DeviceContext at 56 and its PO_FX_COMPONENT_V1s (32 bytes: Id,
  * IdleStateCount at 16) at 64.  V2 puts a ULONGLONG Flags at 8 (callbacks
@@ -102,7 +143,7 @@ NT_API void nt_PoFxCompleteDevicePowerNotRequired(NtPoFx *h);
  * components at 80); V3 adds the directed power callbacks and their
  * timeout before DeviceContext (88; ComponentCount 96, components 104).
  * PO_FX_COMPONENT_V2 is 56 bytes: Id, Flags, DeepestWakeableIdleState,
- * IdleStateCount at 28. */
+ * IdleStateCount at 28). V1 and V2 have IdleStates pointers at 24 and 32. */
 NT_API NTSTATUS nt_PoFxRegisterDevice(NT_DEVICE_OBJECT *pdo, const UINT8 *dev, NtPoFx **handle)
 {
     if (!pdo || !dev || !handle) return NT_STATUS_INVALID_PARAMETER;
@@ -111,9 +152,19 @@ NT_API NTSTATUS nt_PoFxRegisterDevice(NT_DEVICE_OBJECT *pdo, const UINT8 *dev, N
     UINT32 cb = version == 1 ? 8 : 16, ctx = version == 1 ? 56 : version == 2 ? 64 : 88;
     UINT32 count_at = version == 1 ? 4 : ctx + 8, comp = version == 1 ? 64 : ctx + 16;
     UINT32 stride = version == 1 ? 32 : 56, states_at = version == 1 ? 16 : 28;
+    UINT32 state_ptr_at = version == 1 ? 24 : 32;
     UINT32 components = *(const UINT32 *)(dev + count_at);
     if (!components) return NT_STATUS_INVALID_PARAMETER;
-    NtPoFx *h = kzalloc(sizeof(*h));
+    size_t bytes = sizeof(NtPoFx) + (size_t)components * sizeof(FxComponent);
+    for (UINT32 i = 0; i < components; i++) {
+        const UINT8 *source = dev + comp + (size_t)i * stride;
+        UINT32 states = *(const UINT32 *)(source + states_at);
+        const FxIdleState *data = *(const FxIdleState *const *)(source + state_ptr_at);
+        if (!states || !data) return NT_STATUS_INVALID_PARAMETER;
+        if (states > (SIZE_MAX - bytes) / sizeof(*data)) return NT_STATUS_INSUFFICIENT_RESOURCES;
+        bytes += (size_t)states * sizeof(*data);
+    }
+    NtPoFx *h = kzalloc(bytes);
     if (!h) return NT_STATUS_INSUFFICIENT_RESOURCES;
     h->pdo = pdo;
     h->active = *(PoFxCondition const *)(dev + cb);
@@ -122,10 +173,19 @@ NT_API NTSTATUS nt_PoFxRegisterDevice(NT_DEVICE_OBJECT *pdo, const UINT8 *dev, N
     h->required = *(PoFxDevicePower const *)(dev + cb + 24);
     h->not_required = *(PoFxDevicePower const *)(dev + cb + 32);
     h->ctx = *(void *const *)(dev + ctx);
-    h->count = components < MAX_COMPONENTS ? components : MAX_COMPONENTS;
-    for (UINT32 i = 0; i < h->count; i++) {
-        UINT32 n = *(const UINT32 *)(dev + comp + i * stride + states_at);
-        h->c[i] = (FxComponent){ 0, true, false, 0, n > 1 ? n - 1 : 0 };
+    h->count = components;
+    FxIdleState *copy = (FxIdleState *)(h->c + components);
+    for (UINT32 i = 0; i < components; i++) {
+        const UINT8 *source = dev + comp + (size_t)i * stride;
+        UINT32 states = *(const UINT32 *)(source + states_at);
+        const FxIdleState *data = *(const FxIdleState *const *)(source + state_ptr_at);
+        /* V2/V3 ProviderCount follows IdleStates. Until the dependency graph
+         * is managed, preserve all-components idle gating on these devices. */
+        if (version != 1 && *(const UINT32 *)(source + 40)) h->has_dependencies = true;
+        memcpy(copy, data, (size_t)states * sizeof(*copy));
+        h->c[i] = (FxComponent){ .active = true, .state_count = states, .select_pending = true,
+                                 .latency = PO_FX_UNKNOWN_TIME, .residency = PO_FX_UNKNOWN_TIME, .states = copy };
+        copy += states;
     }
     h->powered = true;
     nt_KeInitializeEvent(&h->changed, NT_SynchronizationEvent, 0);
@@ -137,6 +197,22 @@ NT_API NTSTATUS nt_PoFxRegisterDevice(NT_DEVICE_OBJECT *pdo, const UINT8 *dev, N
     spin_unlock_irqrestore(&g_fx_lock, s);
     *handle = h;
     return NT_STATUS_SUCCESS;
+}
+
+static UINT32 fx_idle_target(FxComponent *c)
+{
+    if (!c->select_pending) return c->target_state;
+    c->select_pending = false;
+    for (UINT32 i = c->state_count - 1; i > 0; i--) {
+        const FxIdleState *state = &c->states[i];
+        if (state->latency != PO_FX_UNKNOWN_TIME && state->residency != PO_FX_UNKNOWN_TIME &&
+            state->latency <= c->latency && state->residency <= c->residency) {
+            c->target_state = i;
+            return i;
+        }
+    }
+    c->target_state = 0;
+    return 0;
 }
 
 /* (the power thread frees it, after any callback it is making) */
@@ -157,6 +233,7 @@ static int fx_next(NtPoFx *h, bool thread, UINT32 *comp, UINT32 *state)
     for (UINT32 i = 0; i < h->count; i++) {
         FxComponent *x = &h->c[i];
         if (x->refs <= 0 || x->active || x->idling) continue;
+        if (h->pending == FX_NOT_REQUIRED || (h->pending == FX_STATE && h->pending_component == i)) continue;
         if (h->powered && !x->fstate) {
             x->active = true;
             *comp = i;
@@ -184,14 +261,20 @@ static int fx_next(NtPoFx *h, bool thread, UINT32 *comp, UINT32 *state)
         if (x->refs > 0 || x->active || x->idling) all_idle = false;
     }
     if (!all_idle) h->idle_since = 0;
-    if (!thread || h->pending || !h->powered || !all_idle) return DO_NOTHING;
-    for (UINT32 i = 0; i < h->count; i++)
-        if (h->c[i].fstate != h->c[i].deepest) {
-            h->pending = FX_STATE;
-            *comp = h->pending_component = i;
-            *state = h->pending_state = h->c[i].deepest;
-            return DO_STATE;
-        }
+    if (!thread || h->pending || !h->powered) return DO_NOTHING;
+    if (!all_idle && h->has_dependencies) return DO_NOTHING;
+    for (UINT32 i = 0; i < h->count; i++) {
+        FxComponent *x = &h->c[i];
+        if (x->refs > 0 || x->active || x->idling) continue;
+        UINT32 target = fx_idle_target(x);
+        if (x->fstate == target) continue;
+        h->pending = FX_STATE;
+        *comp = h->pending_component = i;
+        /* Idle-state callback transitions run between F0 and one low-power state. */
+        *state = h->pending_state = x->fstate ? 0 : target;
+        return DO_STATE;
+    }
+    if (!all_idle) return DO_NOTHING;
     UINT64 now = sched_ticks() + 1;
     if (!h->idle_since) h->idle_since = now;
     if (now - h->idle_since < h->timeout) return DO_NOTHING;
@@ -360,6 +443,31 @@ NT_API void nt_PoFxSetDeviceIdleTimeout(NtPoFx *h, UINT64 timeout)
     IrqState s = spin_lock_irqsave(&h->lock);
     h->timeout = timeout / 100000;              /* (10 ms ticks) */
     spin_unlock_irqrestore(&h->lock, s);
+}
+
+static void fx_set_idle_hint(NtPoFx *h, UINT32 component, UINT64 value, bool latency)
+{
+    if (!h || component >= h->count) return;
+    IrqState irq = spin_lock_irqsave(&h->lock);
+    FxComponent *c = &h->c[component];
+    UINT64 *hint = latency ? &c->latency : &c->residency;
+    bool changed = !h->gone && *hint != value;
+    if (changed) {
+        *hint = value;
+        c->select_pending = true;
+    }
+    spin_unlock_irqrestore(&h->lock, irq);
+    if (changed) po_kick();
+}
+
+NT_API void nt_PoFxSetComponentLatency(NtPoFx *h, UINT32 component, UINT64 latency)
+{
+    fx_set_idle_hint(h, component, latency, true);
+}
+
+NT_API void nt_PoFxSetComponentResidency(NtPoFx *h, UINT32 component, UINT64 residency)
+{
+    fx_set_idle_hint(h, component, residency, false);
 }
 
 NT_API void nt_PoFxCompleteDirectedPowerDown(NtPoFx *h) { (void)h; }    /* (never asked for) */

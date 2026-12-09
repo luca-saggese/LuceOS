@@ -45,6 +45,7 @@ void IdleSetStates(UINT32 cpu, const IdleState *s, int n, const char *source);
  * waiting: wait in a C-state until an interrupt (handled before this
  * returns, with interrupts off again) or a kick */
 void IdleEnter(void);
+void IdleSetDisplayVSync(bool enabled);
 
 /* Every interrupt, first (interrupt_dispatch), and IdleEnter's return:
  * charge the time waited to the state, and restart a stopped tick */

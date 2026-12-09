@@ -177,6 +177,13 @@ static int pick(const CpuIdle *c, int n, UINT64 us)
     return best;
 }
 
+static bool display_vsync_enabled;
+
+void IdleSetDisplayVSync(bool enabled)
+{
+    __atomic_store_n(&display_vsync_enabled, enabled, __ATOMIC_RELAXED);
+}
+
 void IdleEnter(void)
 {
     PKPCR k = KiGetCurrentKpcr();
@@ -186,6 +193,11 @@ void IdleEnter(void)
     UINT64 now = rdtsc(), until = sched_timer_armed(cpu);
     UINT64 us = until > now && g_tsc_per_tick ? (until - now) * 10000 / g_tsc_per_tick : 0;
     int i = n ? pick(c, n, us) : -1;
+    /* A periodic display interrupt needs a low-latency wakeup. Use the
+     * architectural HLT path when the platform selects a deeper state. */
+    if (i >= 0 && c->s[i].type > 1 &&
+        __atomic_load_n(&display_vsync_enabled, __ATOMIC_RELAXED))
+        i = -1;
     const IdleState *s = i >= 0 ? &c->s[i] : NULL;
     c->last = i >= 0 ? (UINT32)i : 0;
     c->enter_tsc = now;
