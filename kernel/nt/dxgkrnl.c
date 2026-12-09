@@ -1311,15 +1311,16 @@ static NT_API NT_STATUS cb_post_display(void *h, DXGK_DISPLAY_INFORMATION *info)
     if (!a || !info) return NT_STATUS_INVALID_PARAMETER;
     UINT64 phys;
     int w, ht, pitch;
+    bool bgr;
     NtDriverTrace t = NtDriverTraceBegin("wddm", a->drv->service, "AcquirePostDisplayOwnership");
     memset(info, 0, sizeof(*info));
     info->TargetId = UINT32_MAX;                     /* D3DDDI_ID_UNINITIALIZED */
-    if (DisplayPostInfo(&phys, &w, &ht, &pitch) &&
+    if (DisplayPostInfo(&phys, &w, &ht, &pitch, &bgr) &&
         (!a->drv->render || owns_post_scanout(a, phys, (UINT64)ht * pitch))) {
         info->Width = (UINT32)w;
         info->Height = (UINT32)ht;
         info->Pitch = (UINT32)pitch;
-        info->ColorFormat = D3DDDIFMT_X8R8G8B8;
+        info->ColorFormat = bgr ? D3DDDIFMT_X8R8G8B8 : D3DDDIFMT_X8B8G8R8;
         info->PhysicAddress = phys;
         info->TargetId = a->target;
     }
@@ -1702,7 +1703,7 @@ static bool legacy_segments(DxgkAdapter *a)
     if (NT_SUCCESS_(st)) {
         UINT64 phys;
         int w, h, pitch;
-        if (DisplayPostInfo(&phys, &w, &h, &pitch) && phys && w > 0 && h > 0 && pitch > 0) {
+        if (DisplayPostInfo(&phys, &w, &h, &pitch, NULL) && phys && w > 0 && h > 0 && pitch > 0) {
             a->legacy_mem.post_base = phys;
             a->legacy_mem.post_size = (UINT64)h * (UINT64)pitch;
         }
@@ -2675,7 +2676,7 @@ static void boot_panel_timing(DxgkAdapter *a, const UINT8 edid[128])
     if (sum || memcmp(edid, header, sizeof(header)) || edid[18] != 1) return;
     UINT64 phys;
     int w, h, pitch;
-    if (!DisplayPostInfo(&phys, &w, &h, &pitch)) return;
+    if (!DisplayPostInfo(&phys, &w, &h, &pitch, NULL)) return;
     for (unsigned i = 54; i < 126; i += 18) {
         const UINT8 *d = &edid[i];
         UINT32 rate = ((UINT32)d[0] | (UINT32)d[1] << 8) * 10000;
@@ -2819,9 +2820,12 @@ static NT_STATUS reject_boot_scanout(DxgkAdapter *a, const char *reason)
     NT_STATUS st = release_post_display(a, &info);
     if (st != NT_STATUS_SUCCESS) a->drv->ddi.DxgkDdiStopDevice(a->ctx);
     bool restored = st == NT_STATUS_SUCCESS &&
-                    (info.ColorFormat == D3DDDIFMT_X8R8G8B8 || info.ColorFormat == D3DDDIFMT_A8R8G8B8) &&
+                    (info.ColorFormat == D3DDDIFMT_X8R8G8B8 || info.ColorFormat == D3DDDIFMT_A8R8G8B8 ||
+                     info.ColorFormat == D3DDDIFMT_X8B8G8R8 || info.ColorFormat == D3DDDIFMT_A8B8G8R8) &&
                     owns_post_scanout(a, info.PhysicAddress, (UINT64)info.Height * info.Pitch) &&
-                    DisplayRestoreFirmwareScanout(info.PhysicAddress, info.Width, info.Height, info.Pitch);
+                    DisplayRestoreFirmwareScanout(info.PhysicAddress, info.Width, info.Height, info.Pitch,
+                                                  info.ColorFormat == D3DDDIFMT_X8R8G8B8 ||
+                                                  info.ColorFormat == D3DDDIFMT_A8R8G8B8);
     if (!restored)
         kprintf("[DXGK] %s: no usable framebuffer returned after POST release (0x%08x)\n",
                 a->drv->service, (UINT32)st);
@@ -2857,7 +2861,7 @@ static NT_STATUS adapter_start(DxgkAdapter *a, NT_CM_RESOURCE_LIST *xlat)
     int boot_w, boot_h, boot_pitch;
     bool boot_owner = a->drv->render &&
                       DisplayBootFramebuffer(&boot_phys, &boot_size, &boot_w, &boot_h) &&
-                      DisplayPostInfo(&boot_phys, &boot_w, &boot_h, &boot_pitch) &&
+                      DisplayPostInfo(&boot_phys, &boot_w, &boot_h, &boot_pitch, NULL) &&
                       owns_post_scanout(a, boot_phys, (UINT64)boot_h * boot_pitch);
     a->firmware_uma = boot_owner && uses_firmware_uma(a);
     a->display_committed = false;
@@ -2953,7 +2957,7 @@ static NT_STATUS adapter_start(DxgkAdapter *a, NT_CM_RESOURCE_LIST *xlat)
     UINT64 phys;
     int w, h, pitch;
     if (!a->nmodes || !ddi->DxgkDdiIsSupportedVidPn || !ddi->DxgkDdiCommitVidPn ||
-        !DisplayPostInfo(&phys, &w, &h, &pitch)) {
+        !DisplayPostInfo(&phys, &w, &h, &pitch, NULL)) {
         kprintf("[DXGK] %s: no usable VidPN to offer the desktop\n", svc);
         return boot_owner ? reject_boot_scanout(a, "no usable VidPN") : NT_STATUS_SUCCESS;
     }

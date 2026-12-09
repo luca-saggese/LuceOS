@@ -54,6 +54,8 @@ struct DXGKARGCB_GETHANDLEDATA;
 
 #define D3DDDIFMT_A8R8G8B8 21
 #define D3DDDIFMT_X8R8G8B8 22
+#define D3DDDIFMT_A8B8G8R8 32
+#define D3DDDIFMT_X8B8G8R8 33
 
 /* NTSTATUS values the display interfaces use */
 #define STATUS_GRAPHICS_MODE_NOT_PINNED                    ((NT_STATUS)0x401E0307)   /* (informational: succeeded) */

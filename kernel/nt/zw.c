@@ -1810,6 +1810,22 @@ NT_API NTSTATUS nt_ZwQuerySystemInformation(UINT32 cls, void *info, UINT32 len, 
         query_basic_system_information(info);
         return NT_STATUS_SUCCESS;
     }
+    if (cls == SystemBootGraphicsInformation) {
+        if (ret_len) *ret_len = sizeof(NtBootGraphicsInformation);
+        if (len < sizeof(NtBootGraphicsInformation)) return NT_STATUS_INFO_LENGTH_MISMATCH;
+        if (!info) return NT_STATUS_INVALID_PARAMETER;
+        UINT64 phys;
+        int width, height, pitch;
+        bool bgr;
+        if (!DisplayPostInfo(&phys, &width, &height, &pitch, &bgr))
+            return NT_STATUS_DEVICE_NOT_READY;
+        NtBootGraphicsInformation graphics = {
+            .framebuffer = phys, .width = width, .height = height, .pixel_stride = pitch / 4,
+            .flags = 1, .format = bgr ? 4 : 2,
+        };
+        memcpy(info, &graphics, sizeof(graphics));
+        return NT_STATUS_SUCCESS;
+    }
     if (cls == SystemEdidInformation) {
         const UINT8 *edid = FirmwareBootEdid();
         if (ret_len) *ret_len = edid ? BOOT_EDID_BYTES : 0;

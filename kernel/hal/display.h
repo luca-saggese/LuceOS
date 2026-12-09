@@ -193,8 +193,8 @@ bool DisplayWddmAttachNow(const DisplayWddm *drv, const DisplayMode *modes, int 
 void DisplayWddmWithdraw(const DisplayWddm *drv, DisplayMode left);
 /* Identity only. Caller must hold the host's adapter-list lock to use it. */
 const DisplayWddm *DisplayWddmPrimary(void);
-bool DisplayPostInfo(UINT64 *phys, int *w, int *h, int *pitch_bytes);
-bool DisplayRestoreFirmwareScanout(UINT64 phys, UINT32 w, UINT32 h, UINT32 pitch);
+bool DisplayPostInfo(UINT64 *phys, int *w, int *h, int *pitch_bytes, bool *bgr);
+bool DisplayRestoreFirmwareScanout(UINT64 phys, UINT32 w, UINT32 h, UINT32 pitch, bool bgr);
 
 /* -----------------------------------------------------------------------
  * Hyper-V's synthetic video (drivers/hv_video.c), once the host took its

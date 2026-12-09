@@ -115,7 +115,7 @@ void NtNv50VerifyFirmwareScanout(void)
     int w, h, pitch;
     UINT64 aperture, phys, stolen, bytes;
     UINT64 bar = display_bar(&w, &h, &aperture);
-    if (!bar || !DisplayPostInfo(&phys, &w, &h, &pitch) ||
+    if (!bar || !DisplayPostInfo(&phys, &w, &h, &pitch, NULL) ||
         phys < aperture || w < 34 || h < 4 || pitch / 4 < w ||
         !stolen_range(bar, &stolen, &bytes)) return;
 

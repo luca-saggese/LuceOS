@@ -707,18 +707,19 @@ const DisplayWddm *DisplayWddmPrimary(void)
 
 /* What the built-in driver shows now, for a Windows driver taking over
  * (DxgkCbAcquirePostDisplayOwnership): the on-screen page, 32 bpp */
-bool DisplayPostInfo(UINT64 *phys, int *w, int *h, int *pitch_bytes)
+bool DisplayPostInfo(UINT64 *phys, int *w, int *h, int *pitch_bytes, bool *bgr)
 {
     if (d.kind != DRV_BOCHS && d.kind != DRV_GOP) return false;
     *phys = d.vram_phys + (UINT64)d.page * d.cur.h * d.stride * 4;
     *w = d.cur.w;
     *h = d.cur.h;
     *pitch_bytes = d.stride * 4;
+    if (bgr) *bgr = d.bgr;
     return true;
 }
 
 /* Resume drawing to the framebuffer that the miniport left scanning out. */
-bool DisplayRestoreFirmwareScanout(UINT64 phys, UINT32 w, UINT32 h, UINT32 pitch)
+bool DisplayRestoreFirmwareScanout(UINT64 phys, UINT32 w, UINT32 h, UINT32 pitch, bool bgr)
 {
     UINT64 bytes = (UINT64)pitch * h;
     if (d.kind != DRV_GOP || !phys || (phys & 3) || phys >= PHYSMAP_SIZE ||
@@ -729,7 +730,7 @@ bool DisplayRestoreFirmwareScanout(UINT64 phys, UINT32 w, UINT32 h, UINT32 pitch
     d.stride = (int)(pitch / 4);
     d.cur = d.def = (DisplayMode){(int)w, (int)h};
     d.page = 0;
-    d.bgr = true;                       /* X8R8G8B8/A8R8G8B8 from the miniport */
+    d.bgr = bgr;
     d.nmodes = 0;
     add_mode(d.cur.w, d.cur.h);
     publish_surface();
