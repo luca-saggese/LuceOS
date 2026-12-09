@@ -15,12 +15,17 @@
 #include "cpu.h"
 #include "../../mm/pmm.h"
 #include "../../ke/printf.h"
+#include "../../ke/smp.h"
+#include "../../ke/spinlock.h"
 #include "../../include/types.h"
 
 #define PAGE_1GB (1024UL * 1024 * 1024)
+#define PTE_PAT_LARGE (UINT64_C(1) << 12)
 
 /* Current kernel PML4 (virtual address, via physmap) */
 static pte_t *kernel_pml4;
+static KSpinLock g_direct_map_lock = KSPINLOCK_INIT;
+static bool g_pat;
 
 /* Set after CR4.SMAP is enabled; assembly uses this to guard STAC/CLAC on
  * processors that do not implement the feature. */
@@ -79,6 +84,7 @@ static uint64_t map_flags_to_pte(MapFlags mf)
     if (mf & MAP_NO_CACHE)  pte |= PTE_CD;
     if (mf & MAP_NO_EXEC)   pte |= PTE_NX;
     if (mf & MAP_GLOBAL)    pte |= PTE_GLOBAL;
+    if (mf & MAP_WRITE_COMBINE) pte |= PTE_PAT_4K;
     return pte;
 }
 
@@ -106,6 +112,7 @@ static NTSTATUS map_page_4k(uintptr_t va, uintptr_t pa, MapFlags flags)
  * ----------------------------------------------------------------------- */
 static NTSTATUS map_page_2mb(uintptr_t va, uintptr_t pa, MapFlags flags)
 {
+    if (flags & MAP_WRITE_COMBINE) return STATUS_INVALID_PARAMETER;
     pte_t *pdpt = get_or_create_table(kernel_pml4, PML4_IDX(va), true);
     if (!pdpt) return STATUS_NO_MEMORY;
 
@@ -207,11 +214,97 @@ uintptr_t paging_virt_to_phys(uintptr_t va)
 /* -----------------------------------------------------------------------
  * paging_init
  * ----------------------------------------------------------------------- */
+void paging_init_cpu_pat(void)
+{
+    if (!(cpuid(1, 0).edx & (1u << 16))) return;
+    /* Entry 4 is unused by our bootstrap tables. Leave entries 0–3,
+     * including the firmware's WB and UC types, intact. */
+    const uint64_t mask = UINT64_C(0xff) << 32;
+    uint64_t pat = rdmsr(MSR_IA32_PAT);
+    uint64_t new_pat = (pat & ~mask) | (UINT64_C(1) << 32);   /* WC */
+    if (pat != new_pat) wrmsr(MSR_IA32_PAT, new_pat);
+}
+
+/* Preserve the entire old mapping while splitting. The large-page PAT
+ * bit moves to bit 7 only on the final split. g_direct_map_lock held. */
+static bool split_direct_leaf(pte_t *entry, size_t size, size_t child_size)
+{
+    pte_t old = *entry;
+    if (!(old & PTE_PRESENT)) return false;
+    if (!(old & PTE_HUGE)) return true;
+    pte_t *child = alloc_table();
+    if (!child) return false;
+    uintptr_t base = old & PTE_ADDR_MASK & ~(size - 1);
+    pte_t flags = (old & ~PTE_ADDR_MASK) | (old & PTE_PAT_LARGE);
+    if (child_size == PAGE_SIZE)
+        flags = (flags & ~(PTE_HUGE | PTE_PAT_LARGE)) | (old & PTE_PAT_LARGE ? PTE_PAT_4K : 0);
+    for (size_t i = 0; i < 512; i++) child[i] = (base + i * child_size) | flags;
+    __atomic_store_n(entry, table_phys(child) | PTE_PRESENT | PTE_WRITE, __ATOMIC_RELEASE);
+    return true;
+}
+
+static pte_t *direct_leaf_4k(uintptr_t va, bool split)
+{
+    pte_t *pdpt = get_or_create_table(kernel_pml4, PML4_IDX(va), false);
+    if (!pdpt) return NULL;
+    if (split && !split_direct_leaf(&pdpt[PDPT_IDX(va)], PAGE_1GB, HUGE_PAGE_SIZE)) return NULL;
+    pte_t *pd = get_or_create_table(pdpt, PDPT_IDX(va), false);
+    if (!pd) return NULL;
+    if (split && !split_direct_leaf(&pd[PD_IDX(va)], HUGE_PAGE_SIZE, PAGE_SIZE)) return NULL;
+    pte_t *pt = get_or_create_table(pd, PD_IDX(va), false);
+    return pt ? &pt[PT_IDX(va)] : NULL;
+}
+
+bool paging_frame_is_wc(PADDR frame)
+{
+    if (!g_pat || frame >= PHYSMAP_SIZE) return false;
+    const pte_t *leaf = direct_leaf_4k(PHYSMAP_BASE + frame, false);
+    return leaf && (*leaf & (PTE_PRESENT | PTE_PAT_4K | PTE_CD | PTE_WT)) == (PTE_PRESENT | PTE_PAT_4K);
+}
+
+bool paging_set_frames_wc(const PADDR *frames, size_t count, bool enable)
+{
+    if (!g_pat) return false;
+    IrqState s = spin_lock_irqsave(&g_direct_map_lock);
+    for (size_t i = 0; i < count; i++) {
+        PADDR frame = frames[i];
+        if (frame >= PHYSMAP_SIZE || !IS_ALIGNED(frame, PAGE_SIZE)) goto failed;
+        pte_t *identity = direct_leaf_4k(frame, enable);
+        pte_t *direct = direct_leaf_4k(PHYSMAP_BASE + frame, enable);
+        const pte_t mask = PTE_ADDR_MASK | PTE_PRESENT | PTE_PAT_4K | PTE_CD | PTE_WT;
+        pte_t expected = frame | PTE_PRESENT | (enable ? 0 : PTE_PAT_4K);
+        if (!identity || !direct || (*identity & mask) != expected || (*direct & mask) != expected)
+            goto failed;
+    }
+
+    /* Until the caller publishes the frames (or after all views are gone),
+     * nobody can access them. Change both inherited aliases together. */
+    for (size_t i = 0; i < count; i++) {
+        pte_t *identity = direct_leaf_4k(frames[i], false);
+        pte_t *direct = direct_leaf_4k(PHYSMAP_BASE + frames[i], false);
+        pte_t bits = enable ? PTE_PAT_4K : 0;
+        *identity = (*identity & ~PTE_PAT_4K) | bits;
+        *direct = (*direct & ~PTE_PAT_4K) | bits;
+    }
+    spin_unlock_irqrestore(&g_direct_map_lock, s);
+    smp_tlb_flush(0);
+    write_cr3(read_cr3());       /* inherited aliases are nonglobal */
+    smp_invalidate_caches();      /* evict WB lines or drain WC stores before reuse */
+    return true;
+
+failed:
+    /* A completed split is equivalent to the original mapping. */
+    spin_unlock_irqrestore(&g_direct_map_lock, s);
+    return false;
+}
+
 void paging_init(void)
 {
     /* Take ownership of the bootloader's PML4 via the physmap */
     uintptr_t cr3_phys = read_cr3() & PTE_ADDR_MASK;
     kernel_pml4 = pte_phys_to_virt(cr3_phys);
+    g_pat = (cpuid(1, 0).edx & (1u << 16)) != 0;
+    paging_init_cpu_pat();
 
     kprintf("[PAGING] Kernel PML4 at phys=0x%lx, virt=%p\n",
             cr3_phys, (void *)kernel_pml4);

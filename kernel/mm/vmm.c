@@ -457,7 +457,7 @@ static void mapped_free(void *ptr)
 
 /* Frames that are not one run, at consecutive kernel addresses (Windows
  * drivers' MDLs): whole slots of the mapped window with no header page */
-void *kernel_map_frames(const uintptr_t *pa, size_t n, bool no_cache)
+static void *map_kernel_frames(const uintptr_t *pa, size_t n, UINT32 flags)
 {
     if (!g_mapped_ready || !n) return NULL;
     size_t slots = (n + SLOT_PAGES - 1) / SLOT_PAGES;
@@ -471,14 +471,25 @@ void *kernel_map_frames(const uintptr_t *pa, size_t n, bool no_cache)
     if (first >= MAPPED_SLOTS) return NULL;
     uintptr_t va = MAPPED_BASE + first * MAPPED_SLOT;
     for (size_t i = 0; i < n; i++) {
+        MapFlags cache = paging_frame_is_wc(pa[i]) ? MAP_WRITE_COMBINE : flags & MAP_NO_CACHE;
         if (NT_SUCCESS(paging_map(va + i * PAGE_SIZE, pa[i], PAGE_SIZE,
-                                  MAP_WRITABLE | MAP_NO_EXEC | (no_cache ? MAP_NO_CACHE : 0))))
+                                  MAP_NO_EXEC | (flags & ~MAP_NO_CACHE) | cache)))
             continue;
         for (size_t k = 0; k < i; k++) paging_unmap(va + k * PAGE_SIZE, PAGE_SIZE);
         slots_free(first, slots);
         return NULL;
     }
     return (void *)va;
+}
+
+void *kernel_map_frames(const uintptr_t *pa, size_t n, bool no_cache)
+{
+    return map_kernel_frames(pa, n, MAP_WRITABLE | (no_cache ? MAP_NO_CACHE : 0));
+}
+
+void *kernel_map_frames_readonly(const uintptr_t *pa, size_t n)
+{
+    return map_kernel_frames(pa, n, 0);
 }
 
 void kernel_unmap_frames(void *va, size_t n)

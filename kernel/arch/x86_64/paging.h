@@ -42,6 +42,7 @@
 #define PTE_ACCESSED  (UINT64_C(1) << 5)
 #define PTE_DIRTY     (UINT64_C(1) << 6)
 #define PTE_HUGE      (UINT64_C(1) << 7)
+#define PTE_PAT_4K    (UINT64_C(1) << 7)  /* same bit as PS, in a 4 KiB leaf */
 #define PTE_GLOBAL    (UINT64_C(1) << 8)
 #define PTE_NX        (UINT64_C(1) << 63)
 /* Software bit (not present entries): a committed page of a program that
@@ -83,6 +84,7 @@ typedef uint32_t MapFlags;
 #define MAP_NO_EXEC     (1u << 3)  /* PTE_NX */
 #define MAP_HUGE        (1u << 4)  /* Use 2MiB pages */
 #define MAP_GLOBAL      (1u << 5)  /* PTE_GLOBAL (kernel-only, survives CR3 flushes) */
+#define MAP_WRITE_COMBINE (1u << 6) /* 4 KiB mappings, PAT entry 4 */
 
 /*
  * Initialize the kernel paging subsystem.
@@ -91,6 +93,12 @@ typedef uint32_t MapFlags;
  * Must be called after PMM is initialized.
  */
 void paging_init(void);
+
+void paging_init_cpu_pat(void);
+/* Only for owned RAM frames without outstanding views. Restore WB before
+ * returning frames to the PMM. Maps of these frames must inherit their type. */
+bool paging_set_frames_wc(const PADDR *frames, size_t count, bool enable);
+bool paging_frame_is_wc(PADDR frame);
 
 /* 1 after CR4.SMAP is enabled by paging_init(). */
 extern UINT8 g_smap_on;

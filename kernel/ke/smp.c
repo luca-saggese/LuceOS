@@ -450,6 +450,7 @@ static void __attribute__((noreturn)) ap_entry(uint64_t cpu)
     write_cr3(paging_get_kernel_cr3());
     write_cr0(g_bsp_cr0);
     write_cr4(g_bsp_cr4);
+    paging_init_cpu_pat();
     wrmsr(MSR_IA32_EFER, rdmsr(MSR_IA32_EFER) | (g_bsp_efer & (EFER_SCE | EFER_NXE)));
     if (g_bsp_cr4 & (1u << 18))                        /* OSXSAVE: same XCR0 as CPU 0 */
         __asm__ volatile ("xsetbv" : : "c"(0), "a"((uint32_t)g_bsp_xcr0),
