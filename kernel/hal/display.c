@@ -626,7 +626,7 @@ bool DisplayWddmPending(void)
     return __atomic_load_n(&g_wddm.offer, __ATOMIC_ACQUIRE) != NULL;
 }
 
-static bool wddm_attach(void)
+static bool wddm_attach(bool keep_current_mode)
 {
     const DisplayWddm *drv = __atomic_exchange_n(&g_wddm.offer, NULL, __ATOMIC_ACQ_REL);
     if (!drv || g_wddm.drv || !g_wddm.nmodes) return false;
@@ -648,15 +648,27 @@ static bool wddm_attach(void)
         g_wddm.pages = pages;
     }
     DisplayMode c = g_wddm.cur;
-    for (int i = 0; i < g_wddm.nmodes; i++)           /* (the screen's mode now, if the driver has it: at boot the */
-        if (g_wddm.modes[i].w == d.cur.w && g_wddm.modes[i].h == d.cur.h) c = d.cur;   /* saved one came since) */
+    if (keep_current_mode) {
+        /* Deferred offers can outlive a change of the built-in display mode. */
+        for (int i = 0; i < g_wddm.nmodes; i++)
+            if (g_wddm.modes[i].w == d.cur.w && g_wddm.modes[i].h == d.cur.h) c = d.cur;
+    }
     const UINT32 *old = (const UINT32 *)(PHYSMAP_BASE + d.vram_phys + (UINT64)d.page * d.cur.h * d.stride * 4);
-    for (int y = 0; y < c.h; y++)                     /* (what the screen shows, until the desktop redraws) */
-        for (int x = 0; x < c.w; x++)
-            g_wddm.shadow[(size_t)y * c.w + x] = y < d.cur.h && x < d.cur.w ? old[(size_t)y * d.stride + x] : 0;
+    for (int y = 0; y < c.h; y++) {
+        for (int x = 0; x < c.w; x++) {
+            UINT32 pixel = y < d.cur.h && x < d.cur.w ? old[(size_t)y * d.stride + x] : 0;
+            if (!d.bgr)
+                pixel = (pixel & 0xff00ff00u) | ((pixel & 0xffu) << 16) | ((pixel >> 16) & 0xffu);
+            g_wddm.shadow[(size_t)y * c.w + x] = pixel;
+        }
+    }
     /* Preserve POST ownership while the miniport validates the first VidPN. */
     if (!drv->set_mode(drv->ctx, c.w, c.h)) {
-        kprintf("[DISPLAY] %s refused %dx%d; keeping the boot display\n", drv->name, c.w, c.h);
+        kprintf("[DISPLAY] %s refused %dx%d during the display handoff\n", drv->name, c.w, c.h);
+        return false;
+    }
+    if (!drv->display_only && !drv->present(drv->ctx, g_wddm.shadow, c.w, 0, 0, c.w, c.h)) {
+        kprintf("[DISPLAY] %s failed to present its first frame (%dx%d)\n", drv->name, c.w, c.h);
         return false;
     }
     g_wddm.builtin = d;
@@ -672,7 +684,8 @@ static bool wddm_attach(void)
     if (!DisplayModeSupported(d.def.w, d.def.h)) d.def = c;
     __atomic_store_n(&g_wddm.drv, drv, __ATOMIC_RELEASE);
     publish_surface();
-    drv->present(drv->ctx, g_wddm.shadow, c.w, 0, 0, c.w, c.h);
+    if (drv->display_only)
+        drv->present(drv->ctx, g_wddm.shadow, c.w, 0, 0, c.w, c.h);
     kprintf("[DISPLAY] %s (a Windows %sdriver) drives %s: %dx%d, %d mode(s)\n", drv->name,
             drv->display_only ? "display-only " : "display ", d.name ? d.name : "the boot display", c.w, c.h, d.nmodes);
     return true;
@@ -682,7 +695,7 @@ bool DisplayWddmAttachNow(const DisplayWddm *drv, const DisplayMode *modes, int 
 {
     if (g_wddm.drv || DisplayWddmPending()) return false;
     DisplayWddmOffer(drv, modes, n, cur);
-    if (!wddm_attach()) return false;
+    if (!wddm_attach(false)) return false;
     __atomic_store_n(&g_wddm.changed, true, __ATOMIC_RELEASE);
     return true;
 }
@@ -763,7 +776,7 @@ bool DisplayPoll(UINT32 *removed)
     bool changed = __atomic_exchange_n(&g_wddm.changed, false, __ATOMIC_ACQ_REL);
     *removed = 0;
     VgpuRamService();
-    if (__atomic_load_n(&g_wddm.offer, __ATOMIC_ACQUIRE) && wddm_attach()) changed = true;
+    if (__atomic_load_n(&g_wddm.offer, __ATOMIC_ACQUIRE) && wddm_attach(true)) changed = true;
     UINT64 now = sched_ticks();
     for (int dev = 0; dev < VgpuCount(); dev++) {
         if (!vgpu_usable(dev) || (!VgpuChanged(dev) && (!g_vhead_retry[dev] || now < g_vhead_retry[dev])))
