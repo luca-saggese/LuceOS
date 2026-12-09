@@ -294,14 +294,20 @@ static UINT64 image_export(UINT64 base, UINT32 size, const char *name, UINT32 or
     const IMAGE_DATA_DIRECTORY *d = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if (!d->VirtualAddress || d->Size < sizeof(IMAGE_EXPORT_DIRECTORY) || (UINT64)d->VirtualAddress + d->Size > size) return 0;
     const IMAGE_EXPORT_DIRECTORY *e = (const IMAGE_EXPORT_DIRECTORY *)(uintptr_t)(base + d->VirtualAddress);
+    if ((UINT64)e->AddressOfFunctions + (UINT64)e->NumberOfFunctions * sizeof(UINT32) > size ||
+        (UINT64)e->AddressOfNames + (UINT64)e->NumberOfNames * sizeof(UINT32) > size ||
+        (UINT64)e->AddressOfNameOrdinals + (UINT64)e->NumberOfNames * sizeof(UINT16) > size) return 0;
     const UINT32 *fns = (const UINT32 *)(uintptr_t)(base + e->AddressOfFunctions);
     const UINT32 *names = (const UINT32 *)(uintptr_t)(base + e->AddressOfNames);
     const UINT16 *ords = (const UINT16 *)(uintptr_t)(base + e->AddressOfNameOrdinals);
     UINT32 index = (UINT32)-1;
     if (!name) index = ord - e->Base;
     else
-        for (UINT32 i = 0; i < e->NumberOfNames; i++)
-            if (names[i] < size && !strcmp((const char *)(uintptr_t)(base + names[i]), name)) { index = ords[i]; break; }
+        for (UINT32 i = 0; i < e->NumberOfNames; i++) {
+            if (names[i] >= size) continue;
+            const char *entry = (const char *)(uintptr_t)(base + names[i]);
+            if (memchr(entry, 0, size - names[i]) && !strcmp(entry, name)) { index = ords[i]; break; }
+        }
     if (index >= e->NumberOfFunctions || !fns[index] || fns[index] >= size) return 0;
     if (fns[index] - d->VirtualAddress < d->Size) return 0;             /* (forwarded) */
     return base + fns[index];
