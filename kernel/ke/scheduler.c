@@ -909,6 +909,21 @@ void sched_yield(void)
     irq_restore(irq);
 }
 
+bool sched_yield_if_ready(void)
+{
+    bkl_relax();
+    IrqState irq = irq_save();
+    RunQueue *rq = my_rq();
+    spin_lock(&rq->lock);
+    bool ready = rq->head != NULL;
+    if (ready) {
+        g_slice_end[this_cpu()] = false;
+        switch_locked(rq);
+    } else spin_unlock(&rq->lock);
+    irq_restore(irq);
+    return ready;
+}
+
 /* Whether a yield now would hand this CPU to a thread of lower priority
  * (only such threads are queued here): a kernel thread above programs that
  * wants to come back soon sleeps briefly instead, as a timed wake-up then
@@ -1082,7 +1097,7 @@ void sched_idle_restart_tick(void)
     timer_arm(cpu, at);
 }
 
-void sched_tick(void)
+void sched_tick(bool user_mode)
 {
     /* The global tick follows the TSC, so it neither runs N times too fast
      * with N CPUs nor loses time while CPU 0 waits for the kernel lock
@@ -1127,6 +1142,10 @@ void sched_tick(void)
     if (tick) {
         charge(cur, cpu);                   /* (a thread that keeps its CPU is charged as it goes) */
         cur->ticks_total++;
+        if (user_mode)
+            __atomic_add_fetch(&cur->ticks_user, 1, __ATOMIC_RELAXED);
+        else
+            __atomic_add_fetch(&cur->ticks_kernel, 1, __ATOMIC_RELAXED);
         cur->ticks_slice++;
         /* A boost decays a level per quantum run (see boost) */
         if (cur->priority > cur->base_priority && !cur->idle && ++cur->boost_ticks >= TICKS_PER_SLICE) {
@@ -1382,13 +1401,14 @@ void sched_wake_nt_apc(Thread *t)              { unblock(t, false, BOOST_EVENT, 
  * boost.  Queued, it moves to its new place; running, it gives way at once
  * to a queued thread that now outranks it, and a queued thread raised above
  * the one running on its CPU preempts it. */
-void sched_set_base_priority(Thread *t, uint8_t base)
+static uint8_t set_base_priority(Thread *t, uint8_t base, bool actual)
 {
     if (base < 1) base = 1;
     if (base > 31) base = 31;
     IrqState irq;
     RunQueue *rq = lock_thread_rq(t, &irq);
-    if (t->base_priority != base && t->state != THREAD_DEAD && !t->idle) {
+    uint8_t previous = t->idle ? 1 : t->base_priority;
+    if ((t->base_priority != base || (actual && t->priority != base)) && t->state != THREAD_DEAD && !t->idle) {
         bool queued = t->next != NULL;
         uint64_t since = t->ready_tick;
         if (queued) rq_unlink(rq, t);
@@ -1412,7 +1432,11 @@ void sched_set_base_priority(Thread *t, uint8_t base)
         }
     }
     spin_unlock_irqrestore(&rq->lock, irq);
+    return previous;
 }
+
+void sched_set_base_priority(Thread *t, uint8_t base) { set_base_priority(t, base, false); }
+uint8_t sched_set_actual_base_priority(Thread *t, uint8_t base) { return set_base_priority(t, base, true); }
 
 void sched_resched_ipi(void)
 {

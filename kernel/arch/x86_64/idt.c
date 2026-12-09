@@ -189,9 +189,8 @@ static NTSTATUS exception_status(uint64_t vector)
 /* -----------------------------------------------------------------------
  * Page fault handler
  * ----------------------------------------------------------------------- */
-static void handle_page_fault(InterruptFrame *f)
+static void handle_page_fault(InterruptFrame *f, uint64_t cr2)
 {
-    uint64_t cr2 = read_cr2();
 
     /*
      * Error code bits:
@@ -247,7 +246,7 @@ static void handle_page_fault(InterruptFrame *f)
 /* -----------------------------------------------------------------------
  * interrupt_dispatch — called from isr_common in isr_stubs.asm
  * ----------------------------------------------------------------------- */
-static void dispatch(InterruptFrame *frame)
+static void dispatch(InterruptFrame *frame, uint64_t cr2)
 {
     uint64_t vector = frame->vector;
 
@@ -259,7 +258,7 @@ static void dispatch(InterruptFrame *frame)
     if (vector < 32) {
         /* A program's exception goes to its own handlers (SEH) */
         if ((frame->cs & 3) && sched_current()->um && vector != 2 && vector != 8 && vector != 18) {
-            UmUserException(frame, vector == EXC_PAGE_FAULT ? read_cr2() : 0);
+            UmUserException(frame, cr2);
             return;
         }
         const char *name = (vector < 22 && exception_names[vector])
@@ -267,7 +266,7 @@ static void dispatch(InterruptFrame *frame)
                            : "Unknown Exception";
 
         if (vector == EXC_PAGE_FAULT) {
-            handle_page_fault(frame);
+            handle_page_fault(frame, cr2);
             return;
         }
 
@@ -326,7 +325,7 @@ static void dispatch(InterruptFrame *frame)
          * preemptive scheduling: may context-switch to another
          * thread; control returns here (on this thread's stack) before the
          * ISR epilogue performs IRETQ. */
-        sched_tick();
+        sched_tick((frame->cs & 3) == 3);
         return;
     }
 
@@ -408,6 +407,8 @@ void __attribute__((noreturn)) gs_mismatch(InterruptFrame *f, int where)
 void interrupt_dispatch(InterruptFrame *frame)
 {
     uint64_t vector = frame->vector;
+    /* The kernel lock can reenable interrupts while we wait for it. */
+    uint64_t cr2 = vector == EXC_PAGE_FAULT ? read_cr2() : 0;
     /* A device, the timer or an IPI: counted per CPU (SystemProcessor-
      * PerformanceInformation's InterruptCount), and it ends a C-state and
      * a stopped tick (ke/idle.c) */
@@ -437,7 +438,6 @@ void interrupt_dispatch(InterruptFrame *frame)
     if (vector == EXC_PAGE_FAULT && !(frame->cs & 3)) {
         /* the kernel touching a program's committed page for the first
          * time (a copy to or from user memory): back it and retry */
-        uint64_t cr2 = read_cr2();
         if (!(frame->error_code & 1) && cr2 < UINT64_C(0x00007FFFFFFF0000) && sched_current()->um && UmDemandFault(cr2))
             return;
         if (UserCopyFixup(frame)) return;
@@ -464,7 +464,7 @@ void interrupt_dispatch(InterruptFrame *frame)
     bool big = vector != IRQ_TIMER && vector != IRQ_SPURIOUS &&
                !(vector == VECTOR_SYSCALL && (frame->cs & ~3ULL) == GDT_USER_CODE32);
     if (big) { ProfInterrupt(vector); bkl_acquire(); }
-    dispatch(frame);
+    dispatch(frame, cr2);
     /* Returning to a user program that has been killed meanwhile? */
     if ((frame->cs & 3) && sched_current()->um) UmReturnToUserFrame(frame);
     if (big) bkl_release();

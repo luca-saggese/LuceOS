@@ -78,6 +78,8 @@ typedef struct Thread {
 
     /* Timing */
     uint64_t        ticks_total;   /* Total ticks consumed */
+    uint32_t        ticks_user;
+    uint32_t        ticks_kernel;
     uint64_t        ticks_slice;   /* Ticks used in current time slice */
     uint64_t        run_tsc;       /* TSC cycles it has run, up to its last switch out */
     uint64_t        on_tsc;        /* the TSC when it was last charged (switched in, or a tick) */
@@ -274,6 +276,7 @@ extern void (*sched_thread_free_hook)(Thread *t);
  * This is equivalent to NT's NtYieldExecution().
  */
 void sched_yield(void);
+bool sched_yield_if_ready(void);
 /* Only threads of lower priority than the caller are queued on its CPU (a
  * yield would let one run a whole time slice) */
 bool sched_yield_goes_lower(void);
@@ -318,7 +321,7 @@ void sched_wait(void);
  * if its time slice expired or a woken sleeper should run now.
  * Must be called with interrupts DISABLED (we're in an IRQ handler).
  */
-void sched_tick(void);
+void sched_tick(bool user_mode);
 
 /* CPU time (100 ns units, as Windows counts it), measured with the TSC
  * at each switch: what @t has run, the running stretch included */
@@ -362,6 +365,7 @@ void sched_unblock_boost(Thread *t, int boost);
  * ended, preempting or giving way at once as its new rank says.  Program
  * threads get theirs from SetThreadPriority/SetPriorityClass (kernel/um). */
 void sched_set_base_priority(Thread *t, uint8_t base);
+uint8_t sched_set_actual_base_priority(Thread *t, uint8_t base);
 /* Register @t with the Multimedia Class Scheduler at @mm (PRIO_MMCSS or
  * PRIO_MMCSS_AUDIO; 0: unregister), @base its own base priority (what it
  * runs at when it has used up its share, or unregistered) */
