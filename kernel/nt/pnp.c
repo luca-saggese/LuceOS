@@ -348,6 +348,9 @@ static void set_interrupt(NtPdo *p, bool msg)
 /* ---- the PCI bus driver's PDOs ---- */
 
 static const NT_GUID g_bus_std = { 0x496B8280, 0x6F25, 0x11D0, { 0xBE, 0xAF, 0x08, 0x00, 0x2B, 0xE2, 0x09, 0x2F } };
+/* The PCI bus publishes BUS_INTERFACE_STANDARD under its own interface
+ * GUID as well.  The ABI is the same BUS_INTERFACE_STANDARD structure. */
+static const NT_GUID g_pci_bus_std = { 0x496B8281, 0x6F25, 0x11D0, { 0xBE, 0xAF, 0x08, 0x00, 0x2B, 0xE2, 0x09, 0x2F } };
 static const NT_GUID g_bus_pci = { 0xC8EBDFB0, 0xB510, 0x11D0, { 0x80, 0xE5, 0x00, 0xA0, 0xC9, 0x25, 0x42, 0xE3 } };
 
 /* Configuration space, as BUS_INTERFACE_STANDARD and IRP_MN_READ_CONFIG
@@ -506,6 +509,21 @@ static NT_STATUS pdo_pnp(NtPdo *p, NT_IRP *irp, NT_IO_STACK_LOCATION *sl)
     case NT_IRP_MN_STOP_DEVICE:
         st = NT_STATUS_SUCCESS;
         break;
+    case NT_IRP_MN_QUERY_RESOURCES: {
+        /* The caller owns the returned list. Keep the PDO's copy for START_DEVICE. */
+        if (!p->raw) break;
+        size_t bytes = __builtin_offsetof(NT_CM_RESOURCE_LIST, List[0].PartialResourceList.PartialDescriptors) +
+                       p->raw->List[0].PartialResourceList.Count * sizeof(NT_CM_PARTIAL_RESOURCE_DESCRIPTOR);
+        NT_CM_RESOURCE_LIST *resources = nt_ExAllocatePoolWithTag(1, bytes, 0x20706E50);
+        if (!resources) {
+            st = NT_STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        memcpy(resources, p->raw, bytes);
+        irp->IoStatus.Information = (NT_ULONG_PTR)resources;
+        st = NT_STATUS_SUCCESS;
+        break;
+    }
     case NT_IRP_MN_QUERY_CAPABILITIES: {
         NT_DEVICE_CAPABILITIES *c = sl->Parameters.Others.Argument1;
         if (!c || c->Size < sizeof(*c)) { st = NT_STATUS_INVALID_PARAMETER; break; }
@@ -552,7 +570,8 @@ static NT_STATUS pdo_pnp(NtPdo *p, NT_IRP *irp, NT_IO_STACK_LOCATION *sl)
     case NT_IRP_MN_QUERY_INTERFACE: {
         const NT_GUID *g = sl->Parameters.QueryInterface.InterfaceType;
         NT_BUS_INTERFACE_STANDARD *b = (NT_BUS_INTERFACE_STANDARD *)sl->Parameters.QueryInterface.Interface;
-        if (!g || memcmp(g, &g_bus_std, sizeof(*g)) || !b || sl->Parameters.QueryInterface.Size < sizeof(*b)) break;
+        if (!g || (memcmp(g, &g_bus_std, sizeof(*g)) && memcmp(g, &g_pci_bus_std, sizeof(*g))) ||
+            !b || sl->Parameters.QueryInterface.Size < sizeof(*b)) break;
         b->Header.Size = sizeof(*b);
         b->Header.Version = 1;
         b->Header.Context = p;
@@ -659,6 +678,85 @@ static NT_STATUS pdo_power(NtPdo *p, NT_IO_STACK_LOCATION *sl)
     return NT_STATUS_SUCCESS;
 }
 
+#define IOCTL_ACPI_EVAL_METHOD_EX 0x0032c018u
+
+static NT_STATUS pdo_acpi_eval_adr(NtPdo *p, NT_IRP *irp, const NT_IO_STACK_LOCATION *sl)
+{
+    UINT32 in = sl->Parameters.DeviceIoControl.InputBufferLength;
+    UINT32 out = sl->Parameters.DeviceIoControl.OutputBufferLength;
+    UINT32 *buffer = irp->AssociatedIrp.SystemBuffer;
+    irp->IoStatus.Information = 0;
+    if (KeIrql() >= DISPATCH_LEVEL || !buffer || in < 260) return NT_STATUS_INVALID_PARAMETER;
+    const char *path = (const char *)(buffer + 1);
+    size_t length = strnlen(path, 256);
+    /* DXGKrnl may express the zero-argument _ADR request in either form. */
+    if (buffer[0] == 0x46696541u) {
+        if (in < 268 || buffer[66] != 0) return NT_STATUS_NOT_SUPPORTED;
+    } else if (buffer[0] != 0x41696541u) return NT_STATUS_NOT_SUPPORTED;
+    if (length == 256 || length < 5 || strcmp(path + length - 5, "._ADR"))
+        return NT_STATUS_NOT_SUPPORTED;
+    if (out < 20) return NT_STATUS_BUFFER_TOO_SMALL;
+
+    UINT64 adr;
+    if (!AmlPciEvalInteger(p->pci.bus, p->pci.dev, p->pci.func, path, &adr))
+        return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+    if (adr > UINT32_MAX) return NT_STATUS_NOT_SUPPORTED;
+    buffer[0] = 0x426f6541u; /* ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE */
+    buffer[1] = 20;
+    buffer[2] = 1;
+    buffer[3] = 4u << 16;  /* ACPI_METHOD_ARGUMENT_INTEGER, four bytes */
+    buffer[4] = (UINT32)adr;
+    irp->IoStatus.Information = 20;
+    return NT_STATUS_SUCCESS;
+}
+
+#define NT_IOCTL_ACPI_ENUM_CHILDREN 0x0032c020u
+#define ACPI_ENUM_INPUT_SIGNATURE 0x48696541u
+#define ACPI_ENUM_OUTPUT_SIGNATURE 0x47696541u
+
+static NT_STATUS pdo_device_control(NtPdo *p, NT_IRP *irp, const NT_IO_STACK_LOCATION *sl)
+{
+    if (!p || p->usb || p->root || p->parent) return NT_STATUS_INVALID_DEVICE_REQUEST;
+    UINT32 code = sl->Parameters.DeviceIoControl.IoControlCode;
+    if (code == IOCTL_ACPI_EVAL_METHOD_EX) return pdo_acpi_eval_adr(p, irp, sl);
+    if (code != NT_IOCTL_ACPI_ENUM_CHILDREN) return NT_STATUS_INVALID_DEVICE_REQUEST;
+
+    UINT32 in = sl->Parameters.DeviceIoControl.InputBufferLength;
+    UINT32 out = sl->Parameters.DeviceIoControl.OutputBufferLength;
+    UINT32 *buffer = irp->AssociatedIrp.SystemBuffer;
+    irp->IoStatus.Information = 0;
+    if (KeIrql() >= DISPATCH_LEVEL || !buffer || in < 3 * sizeof(UINT32) ||
+        buffer[0] != ACPI_ENUM_INPUT_SIGNATURE)
+        return NT_STATUS_INVALID_PARAMETER;
+    const UINT32 header = 2 * sizeof(UINT32);
+    if (out < header) return NT_STATUS_BUFFER_TOO_SMALL;
+
+    UINT32 flags = buffer[1];
+    if ((flags & 3) != 1 && (flags & 3) != 2) return NT_STATUS_INVALID_PARAMETER;
+    if (flags & ~7u) return NT_STATUS_INVALID_PARAMETER;
+    char name[5];
+    if (flags & 4) {
+        if (in < 3 * sizeof(UINT32) + sizeof(name) || buffer[2] != sizeof(name))
+            return NT_STATUS_INVALID_PARAMETER;
+        memcpy(name, buffer + 3, sizeof(name));
+        if (name[4] || strlen(name) != 4) return NT_STATUS_INVALID_PARAMETER;
+    }
+    UINT32 count = 0;
+    UINT32 bytes = AmlPciEnumChildren(p->pci.bus, p->pci.dev, p->pci.func, (flags & 3) == 2,
+                                     flags & 4 ? name : NULL, buffer + 2, out - header, &count);
+    if (!bytes) {
+        kprintf("[PNP ACPI] %s: no namespace data for ENUM_CHILDREN\n", p->instance);
+        return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    bool short_buffer = out < bytes;
+    buffer[0] = ACPI_ENUM_OUTPUT_SIGNATURE;
+    buffer[1] = short_buffer ? bytes : count;
+    irp->IoStatus.Information = short_buffer ? header : bytes;
+    kprintf("[PNP ACPI] %s: ENUM_CHILDREN flags=0x%x entries=%u bytes=%u capacity=%u\n",
+            p->instance, flags, count, bytes, out);
+    return short_buffer ? NT_STATUS_BUFFER_OVERFLOW : NT_STATUS_SUCCESS;
+}
+
 /* The PDOs' dispatch routine (every major function) */
 static NT_API NT_STATUS pdo_dispatch(NT_DEVICE_OBJECT *dev, NT_IRP *irp)
 {
@@ -669,6 +767,7 @@ static NT_API NT_STATUS pdo_dispatch(NT_DEVICE_OBJECT *dev, NT_IRP *irp)
     case NT_IRP_MJ_PNP:            st = pdo_pnp(p, irp, sl); break;
     case NT_IRP_MJ_POWER:          st = pdo_power(p, sl); break;
     case NT_IRP_MJ_SYSTEM_CONTROL: st = irp->IoStatus.Status; break;
+    case NT_IRP_MJ_DEVICE_CONTROL: st = pdo_device_control(p, irp, sl); break;
     default:                       st = NT_STATUS_INVALID_DEVICE_REQUEST; break;
     }
     irp->IoStatus.Status = st;

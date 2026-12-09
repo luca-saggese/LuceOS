@@ -82,6 +82,11 @@ int AmlThermalRequest(void);
  * one, else the bridge swizzle): the GSI that pin @pin (0 = INTA) of device
  * @dev on bus @bus is wired to, and how it triggers */
 bool AmlPciIrq(UINT8 bus, UINT8 dev, UINT8 pin, UINT32 *gsi, bool *level, bool *low);
+/* Serialize the PCI function's ACPI namespace for IOCTL_ACPI_ENUM_CHILDREN.
+ * Returns required bytes, or zero when no namespace device can be found. */
+UINT32 AmlPciEnumChildren(UINT8 bus, UINT8 dev, UINT8 fn, bool recursive,
+                          const char *filter, void *entries, UINT32 capacity, UINT32 *count);
+bool AmlPciEvalInteger(UINT8 bus, UINT8 dev, UINT8 fn, const char *path, UINT64 *value);
 bool AmlPciRoutingPending(void);
 
 /* The SCI is an interrupt (false: polled) */

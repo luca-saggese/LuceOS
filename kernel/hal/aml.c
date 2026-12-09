@@ -898,6 +898,87 @@ static uacpi_namespace_node *bus_node(UINT8 bus)
     return NULL;
 }
 
+static uacpi_namespace_node *pci_namespace_device(UINT8 bus, UINT8 dev, UINT8 fn)
+{
+    uacpi_namespace_node *parent = bus_node(bus);
+    if (!parent) return NULL;
+    AdrFind device = { ((UINT64)dev << 16) | fn, NULL };
+    uacpi_namespace_for_each_child(parent, match_adr, NULL, UACPI_OBJECT_DEVICE_BIT, 1, &device);
+    return device.found;
+}
+
+bool AmlPciEvalInteger(UINT8 bus, UINT8 dev, UINT8 fn, const char *path, UINT64 *value)
+{
+    uacpi_namespace_node *device = pci_namespace_device(bus, dev, fn);
+    if (!device) return false;
+
+    /* Only execute a name scoped to this PDO or a descendant of it. */
+    const char *scope = uacpi_namespace_node_generate_absolute_path(device);
+    if (!scope) return false;
+    size_t length = strlen(scope);
+    bool same_scope = !strncmp(path, scope, length) && path[length] == '.';
+    uacpi_free_absolute_path(scope);
+    if (!same_scope) return false;
+
+    uacpi_u64 result;
+    if (uacpi_eval_simple_integer(device, path, &result) != UACPI_STATUS_OK) return false;
+    *value = result;
+    return true;
+}
+
+typedef struct {
+    const char *filter;
+    UINT8 *entries;
+    UINT32 capacity, bytes, count;
+    bool failed;
+} AmlEnumChildren;
+
+static uacpi_iteration_decision enum_acpi_child(void *arg, uacpi_namespace_node *node, uacpi_u32 depth)
+{
+    (void)depth;
+    AmlEnumChildren *ctx = arg;
+    const char *path = uacpi_namespace_node_generate_absolute_path(node);
+    if (!path) {
+        ctx->failed = true;
+        return UACPI_ITERATION_DECISION_BREAK;
+    }
+    const char *leaf = strrchr(path, '.');
+    leaf = leaf ? leaf + 1 : path + 1;
+    if (!ctx->filter || !strcmp(leaf, ctx->filter)) {
+        UINT32 length = (UINT32)strlen(path) + 1;
+        UINT32 bytes = 2 * sizeof(UINT32) + length;
+        if (ctx->entries && bytes <= ctx->capacity && ctx->bytes <= ctx->capacity - bytes) {
+            uacpi_namespace_node *first = NULL;
+            UINT32 flags = uacpi_namespace_node_next(node, &first) == UACPI_STATUS_OK;
+            UINT8 *out = ctx->entries + ctx->bytes;
+            memcpy(out, &flags, sizeof(flags));
+            memcpy(out + sizeof(flags), &length, sizeof(length));
+            memcpy(out + 2 * sizeof(UINT32), path, length);
+        }
+        ctx->bytes += bytes;
+        ctx->count++;
+    }
+    uacpi_free_absolute_path(path);
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+UINT32 AmlPciEnumChildren(UINT8 bus, UINT8 dev, UINT8 fn, bool recursive,
+                          const char *filter, void *entries, UINT32 capacity, UINT32 *count)
+{
+    uacpi_namespace_node *device = pci_namespace_device(bus, dev, fn);
+    if (!device) return 0;
+
+    AmlEnumChildren ctx = { .filter = filter, .entries = entries, .capacity = capacity };
+    enum_acpi_child(&ctx, device, 0);
+    if (!ctx.failed)
+        uacpi_namespace_for_each_child(device, enum_acpi_child, NULL,
+                                       filter ? UACPI_OBJECT_ANY_BIT : UACPI_OBJECT_DEVICE_BIT,
+                                       recursive ? UINT32_MAX : 1, &ctx);
+    if (ctx.failed) return 0;
+    *count = ctx.count;
+    return ctx.bytes + 2 * sizeof(UINT32);
+}
+
 /* The PCI-to-PCI bridges (header type 1) found at boot, parents first; the
  * namespace device of each, and its _PRT */
 static void find_bridges(void)
