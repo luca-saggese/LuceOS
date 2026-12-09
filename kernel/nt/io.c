@@ -710,6 +710,19 @@ NT_API void nt_IofCompleteRequest(NT_IRP *irp, char boost)
         }
     }
     bool waited = irp->Flags & IRP_SYNCHRONOUS_API;              /* (read first: a waiter may free it) */
+    /* A driver-built METHOD_BUFFERED IOCTL returns its data before the
+     * caller's event is signalled. Warnings can return a sizing header. */
+    const NT_IO_STACK_LOCATION *top = irp->Tail.Overlay.CurrentStackLocation - 1;
+    if ((irp->Flags & (IRP_BUFFERED_IO | IRP_INPUT_OPERATION | IRP_SYNCHRONOUS_API)) ==
+            (IRP_BUFFERED_IO | IRP_INPUT_OPERATION | IRP_SYNCHRONOUS_API) &&
+        (top->MajorFunction == NT_IRP_MJ_DEVICE_CONTROL || top->MajorFunction == 0x0F) &&
+        (NT_SUCCESS_(irp->IoStatus.Status) || irp->IoStatus.Status == NT_STATUS_BUFFER_OVERFLOW) &&
+        irp->UserBuffer && irp->AssociatedIrp.SystemBuffer) {
+        size_t bytes = irp->IoStatus.Information;
+        UINT32 capacity = top->Parameters.DeviceIoControl.OutputBufferLength;
+        if (bytes > capacity) bytes = capacity;
+        if (bytes) memcpy(irp->UserBuffer, irp->AssociatedIrp.SystemBuffer, bytes);
+    }
     if (irp->UserIosb) *irp->UserIosb = irp->IoStatus;
     if (irp->UserEvent) nt_KeSetEvent(irp->UserEvent, 0, 0);
     if (!waited) async_completed(irp);                           /* (an overlapped request's, if it is one) */
@@ -1344,7 +1357,11 @@ NT_API NT_IRP *nt_IoBuildDeviceIoControlRequest(UINT32 code, NT_DEVICE_OBJECT *d
                                                 NT_IO_STATUS_BLOCK *iosb)
 {
     NT_IRP *irp = nt_IoAllocateIrp(dev->StackSize, 0);
-    if (!irp) return NULL;
+    if (!irp) {
+        kprintf("[NT IO] IoBuildDeviceIoControlRequest failed to allocate IRP: code=%08x stack=%d caller=%p\n",
+                code, dev->StackSize, __builtin_return_address(0));
+        return NULL;
+    }
     UINT32 method = code & 3;
     NT_IO_STACK_LOCATION *sl = NtIrpNextStack(irp);
     sl->MajorFunction = internal ? 0x0F /* INTERNAL_DEVICE_CONTROL */ : NT_IRP_MJ_DEVICE_CONTROL;
@@ -1358,11 +1375,17 @@ NT_API NT_IRP *nt_IoBuildDeviceIoControlRequest(UINT32 code, NT_DEVICE_OBJECT *d
         UINT32 n = in_len > out_len ? in_len : out_len;
         if (n) {
             irp->AssociatedIrp.SystemBuffer = kzalloc(n);
-            if (!irp->AssociatedIrp.SystemBuffer) { kfree(irp); return NULL; }
+            if (!irp->AssociatedIrp.SystemBuffer) {
+                kprintf("[NT IO] IoBuildDeviceIoControlRequest failed to allocate buffer: code=%08x bytes=%u caller=%p\n",
+                        code, n, __builtin_return_address(0));
+                kfree(irp);
+                return NULL;
+            }
             if (in && in_len) memcpy(irp->AssociatedIrp.SystemBuffer, in, in_len);
             irp->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
         }
         irp->UserBuffer = out;
+        if (out && out_len) irp->Flags |= IRP_INPUT_OPERATION;
     } else if (method == NT_METHOD_IN_DIRECT || method == NT_METHOD_OUT_DIRECT) {
         sl->Parameters.DeviceIoControl.Type3InputBuffer = in;
         if (out && out_len) {
@@ -1468,13 +1491,15 @@ static void worker_thread(void *arg)
 
 void NtIoWorkerInit(void)
 {
-    NtExWorkerInit();
     work_list_init(&g_work);
     nt_KeInitializeEvent(&g_work_event, NT_SynchronizationEvent, 0);
     if (sched_create_thread("nt-workitem", worker_thread, NULL, 9)) g_worker_started = true;
     nt_KeInitializeEvent(&g_done_event, NT_SynchronizationEvent, 0);
     if (!sched_create_thread("nt-iocomplete", completion_thread, NULL, 9))
         kprintf("[NT] no I/O completion thread: overlapped device requests never finish\n");
+    NtExWorkerInit();
+    NtWnfInit();
+    NtHardErrorInit();
 }
 
 NT_API NT_IO_WORKITEM *nt_IoAllocateWorkItem(NT_DEVICE_OBJECT *dev)
@@ -1638,17 +1663,69 @@ void NtIoFreeDriverExtensions(NT_DRIVER_OBJECT *drv)
  * Error log and WMI: a driver records events; NovaOS writes error-log
  * entries to the kernel log and has no WMI consumer yet
  * ----------------------------------------------------------------------- */
+typedef struct {
+    UINT8 major, retry;
+    UINT16 dump_bytes, strings, string_offset, category;
+    NT_STATUS code;
+    UINT32 unique;
+    NT_STATUS status;
+    UINT32 sequence, ioctl;
+    UINT64 device_offset;
+    UINT32 dump[];
+} NtErrorPacket;
+
+typedef struct {
+    size_t bytes;
+    _Alignas(NtErrorPacket) UINT8 packet[];
+} NtErrorEntry;
+
+_Static_assert(offsetof(NtErrorPacket, dump) == 40, "Windows error log packet header");
+
 NT_API void *nt_IoAllocateErrorLogEntry(void *io_object, UINT8 size)
 {
     (void)io_object;
-    return kzalloc(size < 16 ? 16 : size);
+    size_t bytes = size > sizeof(NtErrorPacket) ? size : sizeof(NtErrorPacket);
+    NtErrorEntry *entry = kzalloc(sizeof(*entry) + bytes);
+    if (!entry) return NULL;
+    entry->bytes = bytes;
+    return entry->packet;
+}
+
+NT_API void nt_IoFreeErrorLogEntry(void *packet)
+{
+    if (packet) kfree((UINT8 *)packet - offsetof(NtErrorEntry, packet));
 }
 
 NT_API void nt_IoWriteErrorLogEntry(void *entry)
 {
     if (!entry) return;
-    kprintf("[NT] driver error-log entry\n");
-    kfree(entry);
+    const NtErrorPacket *packet = entry;
+    const NtErrorEntry *buffer = (const NtErrorEntry *)((const UINT8 *)entry - offsetof(NtErrorEntry, packet));
+    UINT64 caller = (UINT64)(uintptr_t)__builtin_return_address(0);
+    NtDriver *drv = NtDrvByAddress(caller);
+    const char *service = drv ? drv->service : "driver";
+    kprintf("[NT] %s error-log code=0x%08x status=0x%08x unique=0x%08x\n",
+            service, (UINT32)packet->code, (UINT32)packet->status, packet->unique);
+    size_t offset = packet->string_offset;
+    if (packet->strings && offset >= offsetof(NtErrorPacket, dump) && offset < buffer->bytes) {
+        const UINT8 *s = (const UINT8 *)packet + offset;
+        size_t units = (buffer->bytes - offset) / 2;
+        for (UINT16 i = 0; i < packet->strings && i < 4 && units; i++) {
+            char message[97];
+            size_t used = 0;
+            while (units) {
+                UINT16 c = (UINT16)s[0] | ((UINT16)s[1] << 8);
+                s += 2;
+                units--;
+                if (!c) break;
+                if (used < sizeof(message) - 1) message[used++] = c >= 32 && c <= 126 ? (char)c : '?';
+            }
+            message[used] = 0;
+            kprintf("[NT] %s error-log detail %u: %s\n", service, (unsigned)i + 1, message);
+        }
+    }
+
+    nt_IoFreeErrorLogEntry(entry);
 }
 
 NT_API NTSTATUS nt_IoWMIRegistrationControl(NT_DEVICE_OBJECT *dev, UINT32 action) { (void)dev; (void)action; return NT_STATUS_SUCCESS; }

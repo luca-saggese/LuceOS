@@ -167,9 +167,6 @@ void NtDrvInit(void)
     NtIoInit();
     NtKeInit();
     NtIoWorkerInit();
-    NtExWorkerInit();
-    NtWnfInit();
-    NtHardErrorInit();
     NtDxgkInit();
     HardwareDiagnosticsInit();
 }
