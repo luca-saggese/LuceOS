@@ -19,6 +19,8 @@ NT_API void      nt_KeAcquireSpinLockAtDpcLevel(NT_KSPIN_LOCK *l);
 NT_API void      nt_KeReleaseSpinLockFromDpcLevel(NT_KSPIN_LOCK *l);
 NT_API void     *nt_ExAllocatePoolWithTag(int type, UINT64 size, UINT32 tag);
 NT_API void      nt_ExFreePool(void *p);
+NT_API INT64     nt_KeQueryPerformanceCounter(INT64 *freq);
+NT_API UINT32    nt_PsGetCurrentProcessSessionId(void);
 NT_API NT_STATUS nt_IoCreateDevice(NT_DRIVER_OBJECT *drv, unsigned int ext_size, NT_UNICODE_STRING *name,
                                    unsigned int type, unsigned int characteristics, unsigned char exclusive,
                                    NT_DEVICE_OBJECT **out);
@@ -60,5 +62,3 @@ NT_API NT_STATUS nt_IoGetDeviceProperty(NT_DEVICE_OBJECT *pdo, int prop, UINT32 
 NT_API void      nt_IoDisconnectInterrupt(void *obj);
 NT_API UINT8     nt_KeAcquireInterruptSpinLock(void *obj);
 NT_API void      nt_KeReleaseInterruptSpinLock(void *obj, UINT8 old);
-NT_API INT64     nt_KeQueryPerformanceCounter(INT64 *freq);
-NT_API UINT32    nt_PsGetCurrentProcessSessionId(void);
