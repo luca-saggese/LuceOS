@@ -120,3 +120,11 @@ void serial_write(const char *buf, size_t len)
         serial_putc(buf[i]);
     }
 }
+
+int serial_try_getc(void)
+{
+    if (!g_serial_port || !(inb(g_serial_port + UART_LSR) & LSR_DR)) return -1;
+    return inb(g_serial_port + UART_RBR);
+}
+
+bool serial_ready(void) { return g_serial_port != 0; }
