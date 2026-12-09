@@ -689,6 +689,7 @@ static NTSTATUS drv_load(const char *service)
     if (!builtin) NtPsNotifyImage(path, 0, m.base, m.size, true);
     drv->started = true;
     NtWnfDriverStarted(drv);
+    NtPnpDriverRootReady(drv);
     drv->next = g_drivers;
     g_drivers = drv;
     return st;

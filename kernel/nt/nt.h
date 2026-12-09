@@ -65,6 +65,7 @@ struct NtDriver {
     UINT32            trace_waits, trace_delays;
     bool              unload_pending;   /* closes the driver to new references */
     bool              started;          /* DriverEntry succeeded */
+    UINT32            root_report_node; /* root PDO requested in DriverEntry */
     bool              dll;              /* an export driver, loaded for its exports (WdfLdr.sys): no driver object */
 };
 
@@ -99,6 +100,7 @@ void      NtDrvBootOptions(void);
  * (no such service or file), STATUS_INVALID_IMAGE_FORMAT,
  * STATUS_PROCEDURE_NOT_FOUND (an import NovaOS lacks: logged by name), or
  * what DriverEntry returned */
+void      NtPnpDriverRootReady(NtDriver *driver);
 void      NtWnfInit(void);
 void      NtWnfDriverStarted(NtDriver *drv);
 void      NtWnfDriverGone(NtDriver *drv);

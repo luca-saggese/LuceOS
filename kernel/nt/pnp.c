@@ -1494,7 +1494,7 @@ NTSTATUS NtPnpUnbindDriver(UINT32 node)
 
 /* ---- USB arrivals and removals (on the PnP thread, after NtPnpBoot) ---- */
 
-enum { WORK_USB_ARRIVED, WORK_SURPRISE };
+enum { WORK_USB_ARRIVED, WORK_SURPRISE, WORK_ROOT_REPORTED };
 /* (refs: the queue's, and the usb thread's while it waits for a
  * removal; the last one frees it) */
 typedef struct PnpWork {
@@ -1639,7 +1639,18 @@ static bool inbox_bluetooth(const PnpNode *n, const char *key)
 
 static void run_usb_work(PnpWork *k)
 {
-    if (k->what == WORK_USB_ARRIVED) {
+    if (k->what == WORK_ROOT_REPORTED) {
+        char key[200];
+        PnpNode *n = kmalloc(sizeof(*n));
+        if (n && PnpGet(k->node, n) && (n->flags & PNP_PRESENT)) {
+            UINT32 config = 0;
+            ksnprintf(key, sizeof(key), ENUM_KEY "\\%s", n->instance);
+            if (um_registry_get_dword(key, "ConfigFlags", &config) && (config & 1))
+                PnpSetProblem(k->node, PROB_DISABLED);
+            else NtPnpStart(k->node);
+        }
+        kfree(n);
+    } else if (k->what == WORK_USB_ARRIVED) {
         char key[200], service[64];
         PnpNode *n = kmalloc(sizeof(PnpNode));
         if (n && PnpGet(k->node, n) && (n->flags & PNP_PRESENT) && !(n->flags & PNP_STARTED)) {
@@ -1664,11 +1675,11 @@ static void run_usb_work(PnpWork *k)
 /* Keep PnP off the driver work-item thread. A start can wait for driver
  * work with the PnP mutex held. USB work on that queue would wait for
  * the same mutex and keep the driver's completion from running. */
-static void defer(int what, UINT32 node, bool wait)
+static bool defer(int what, UINT32 node, bool wait)
 {
-    if (!g_worker) return;
+    if (!g_worker) return false;
     PnpWork *k = kzalloc(sizeof(*k));
-    if (!k) return;
+    if (!k) return false;
     k->what = what;
     k->node = node;
     k->refs = wait ? 2 : 1;
@@ -1678,13 +1689,15 @@ static void defer(int what, UINT32 node, bool wait)
     g_usb_work_tail = k;
     spin_unlock_irqrestore(&g_lock, s);
     nt_KeSetEvent(&g_enum_event, 0, 0);
-    if (!wait) return;
+    if (!wait) return true;
     UINT64 end = sched_ticks() + 500;                       /* (5 s) */
     while (!__atomic_load_n(&k->done, __ATOMIC_ACQUIRE) && sched_ticks() < end)
         sched_sleep_until(NULL, sched_ticks() + 1);
-    if (!__atomic_load_n(&k->done, __ATOMIC_ACQUIRE))
+    bool done = __atomic_load_n(&k->done, __ATOMIC_ACQUIRE);
+    if (!done)
         kprintf("[PNP] node %u: its drivers are still coming down after 5 s\n", node);
     work_put(k);
+    return done;
 }
 
 /* Set once NtPnpBoot ran: the registry is loaded and the PnP thread
@@ -1710,6 +1723,153 @@ UINT32 NtPnpRootAdd(const char *instance, const char *cls, const char *hwids, co
     UINT32 id = PnpAdd(PNP_ROOT, n);
     kfree(n);
     return id;
+}
+
+static bool same_root_id(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char x = *a++, y = *b++;
+        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
+        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
+        if (x != y) return false;
+    }
+    return *a == *b;
+}
+
+static UINT32 root_node_id(const char *instance, PnpNode *node)
+{
+    for (UINT32 i = PNP_ROOT + 1, high = PnpCount(); i <= high; i++)
+        if (PnpGet(i, node) && (node->flags & PNP_PRESENT) && node->parent == PNP_ROOT &&
+            same_root_id(node->instance, instance)) return i;
+    return 0;
+}
+
+static void report_multi_value(const char *key, const char *name, const char *ascii)
+{
+    NT_WCHAR text[160];
+    size_t chars = multi_len(ascii);
+    for (size_t i = 0; i < chars; i++) text[i] = (UINT8)ascii[i];
+    text[chars] = 0;
+    um_registry_set_value(key, name, 7 /* REG_MULTI_SZ */, text, (UINT32)(chars + 1) * sizeof(*text));
+}
+
+static NT_STATUS report_root_key(const char *key, const char *service, const char *hwid)
+{
+    if (um_registry_key_exists(key)) {
+        char owner[64];
+        return um_registry_get_sz(key, "Service", owner, sizeof(owner)) && same_root_id(service, owner)
+            ? NT_STATUS_SUCCESS : NT_STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (!um_registry_create_key(key)) return NT_STATUS_INSUFFICIENT_RESOURCES;
+    report_multi_value(key, "HardwareID", hwid);
+    um_registry_set_sz(key, "Service", service);
+    um_registry_set_dword(key, "DeviceReported", 1);
+    char owner[64];
+    if (um_registry_get_sz(key, "Service", owner, sizeof(owner)) && same_root_id(service, owner) &&
+        um_registry_get_value(key, "HardwareID", NULL, NULL, 0) > 0) return NT_STATUS_SUCCESS;
+    um_registry_delete_tree(key);
+    return NT_STATUS_INSUFFICIENT_RESOURCES;
+}
+
+void NtPnpDriverRootReady(NtDriver *driver)
+{
+    if (g_booted && driver->root_report_node && !defer(WORK_ROOT_REPORTED, driver->root_report_node, false))
+        kprintf("[PNP] %s: could not queue its reported root device\n", driver->service);
+}
+
+/* A legacy, resource-free device will be discovered by the root enumerator
+ * and started through the reporting service's AddDevice. */
+NT_API NTSTATUS nt_IoReportRootDevice(NT_DRIVER_OBJECT *object)
+{
+    if (!object || KeIrql() != PASSIVE_LEVEL) return NT_STATUS_INVALID_PARAMETER;
+    NtDriver *driver = NtDrvByObject(object);
+    if (!driver || !driver->service[0]) return NT_STATUS_INVALID_PARAMETER;
+    char hwids[72] = "", instance[80], key[200];
+    ksnprintf(hwids, sizeof(hwids), "ROOT\\%s", driver->service);
+    ksnprintf(instance, sizeof(instance), "%s\\0000", hwids);
+    ksnprintf(key, sizeof(key), ENUM_KEY "\\%s", instance);
+    PnpNode *found = kmalloc(sizeof(*found));
+    if (!found) return NT_STATUS_INSUFFICIENT_RESOURCES;
+    pnp_init();
+    pnp_lock();
+    bool existing = um_registry_key_exists(key);
+    UINT32 node = 0;
+    NT_STATUS status = report_root_key(key, driver->service, hwids);
+    if (NT_SUCCESS(status)) {
+        node = root_node_id(instance, found);
+        if (!node) node = NtPnpRootAdd(instance, NULL, hwids, NULL, driver->service);
+        if (!node && !existing) um_registry_delete_tree(key);
+    }
+    if (node) driver->root_report_node = node;
+    pnp_unlock();
+    kfree(found);
+    if (!node) return NT_SUCCESS(status) ? NT_STATUS_INSUFFICIENT_RESOURCES : status;
+    if (driver->started) NtPnpDriverRootReady(driver);
+    return NT_STATUS_SUCCESS;
+}
+
+NT_API NTSTATUS nt_IoReportDetectedDevice(NT_DRIVER_OBJECT *object, INT32 bus_type, UINT32 bus_number,
+                                         UINT32 slot, const NT_CM_RESOURCE_LIST *resources,
+                                         const void *requirements, UINT8 assigned, NT_DEVICE_OBJECT **pdo)
+{
+    (void)assigned;
+    if (!object || !pdo || KeIrql() != PASSIVE_LEVEL) return NT_STATUS_INVALID_PARAMETER;
+    NtDriver *driver = NtDrvByObject(object);
+    if (!driver || !driver->service[0]) return NT_STATUS_INVALID_PARAMETER;
+    /* A legacy resource claim needs an arbiter. The root path can publish a
+     * resource-free instance and start its own PDO without AddDevice. */
+    if (requirements || (resources && resources->Count) || *pdo) return NT_STATUS_NOT_SUPPORTED;
+
+    static const char *const buses[] = { "Internal", "Isa", "Eisa", "MicroChannel", "TurboChannel", "PCI" };
+    const char *bus = bus_type >= 0 && (UINT32)bus_type < sizeof(buses) / sizeof(*buses) ? buses[bus_type] : NULL;
+    char hardware[80] = "", compatible[160] = "", instance[80], key[200];
+    ksnprintf(hardware, sizeof(hardware), "DETECTED\\%s", driver->service);
+    if (bus) ksnprintf(compatible, sizeof(compatible), "DETECTED%s\\%s", bus, driver->service);
+    size_t end = compatible[0] ? strlen(compatible) + 1 : 0;
+    memcpy(compatible + end, hardware, strlen(hardware) + 2);
+
+    PnpNode *found = kmalloc(sizeof(*found));
+    if (!found) return NT_STATUS_INSUFFICIENT_RESOURCES;
+    pnp_init();
+    pnp_lock();
+    NT_STATUS status = NT_STATUS_INSUFFICIENT_RESOURCES;
+    for (unsigned index = 0; index < 10000; index++) {
+        ksnprintf(instance, sizeof(instance), "ROOT\\%s\\%04u", driver->service, index);
+        ksnprintf(key, sizeof(key), ENUM_KEY "\\%s", instance);
+        bool existing = um_registry_key_exists(key);
+        if (existing) {
+            UINT32 kind, number, saved_slot;
+            if (!um_registry_get_dword(key, "LegacyBusType", &kind) || kind != (UINT32)bus_type ||
+                !um_registry_get_dword(key, "LegacyBusNumber", &number) || number != bus_number ||
+                !um_registry_get_dword(key, "LegacySlotNumber", &saved_slot) || saved_slot != slot) continue;
+        }
+        status = report_root_key(key, driver->service, hardware);
+        if (!NT_SUCCESS(status)) break;
+        if (!existing) {
+            report_multi_value(key, "CompatibleIDs", compatible);
+            um_registry_set_dword(key, "LegacyBusType", (UINT32)bus_type);
+            um_registry_set_dword(key, "LegacyBusNumber", bus_number);
+            um_registry_set_dword(key, "LegacySlotNumber", slot);
+        }
+        UINT32 node = root_node_id(instance, found);
+        if (!node) node = NtPnpRootAdd(instance, NULL, hardware, compatible, driver->service);
+        NtPdo *record = node ? pdo_by_node(node) : NULL;
+        if (node && !record) record = root_new(node, instance);
+        if (!record) {
+            if (node && !existing) PnpDelete(node);
+            if (!existing) um_registry_delete_tree(key);
+            status = NT_STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        record->started = true;
+        strncpy(record->service, driver->service, sizeof(record->service) - 1);
+        PnpSetWindowsDriver(node, record->service);
+        *pdo = record->pdo;
+        break;
+    }
+    pnp_unlock();
+    kfree(found);
+    return status;
 }
 
 NTSTATUS NtPnpRootRemove(UINT32 node)
@@ -1757,6 +1917,7 @@ static void root_boot(void)
     char key[200], cls[64], inst[64], instance[128], desc[96], setup[32];
     char *hw = kmalloc(160), *compat = kmalloc(160);
     NT_WCHAR w[64];
+    PnpNode *present = kmalloc(sizeof(*present));
     for (UINT32 i = 0; hw && compat; i++) {
         int len = um_registry_enum_key(ENUM_KEY "\\ROOT", i, w, 63, NULL);
         if (len < 0) break;
@@ -1772,11 +1933,12 @@ static void root_boot(void)
             multi_get(key, "CompatibleIDs", compat, 0, 160);
             if (!um_registry_get_sz(key, "DeviceDesc", desc, sizeof(desc))) desc[0] = 0;
             if (!um_registry_get_sz(key, "Class", setup, sizeof(setup))) setup[0] = 0;
-            if (hw[0]) NtPnpRootAdd(instance, setup, hw, compat, desc);
+            if (hw[0] && (!present || !root_node_id(instance, present))) NtPnpRootAdd(instance, setup, hw, compat, desc);
         }
     }
     kfree(hw);
     kfree(compat);
+    kfree(present);
 }
 
 /* EFI may leave Interrupt Line unset or set to a legacy PIC IRQ before
