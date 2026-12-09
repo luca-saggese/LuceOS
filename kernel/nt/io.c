@@ -1468,6 +1468,7 @@ static void worker_thread(void *arg)
 
 void NtIoWorkerInit(void)
 {
+    NtExWorkerInit();
     work_list_init(&g_work);
     nt_KeInitializeEvent(&g_work_event, NT_SynchronizationEvent, 0);
     if (sched_create_thread("nt-workitem", worker_thread, NULL, 9)) g_worker_started = true;

@@ -77,6 +77,7 @@ void      NtApcDeliver(void);
 void      NtApcRundown(struct Thread *thread);
 bool      NtApcQueueThread(struct Thread *thread, void *entry);
 bool      NtPsQueueThreadApc(void *object, void *entry);
+void      NtExWorkerInit(void);
 void      NtIoWorkerInit(void);
 /* dxgkrnl.c: \Device\DxgKrnl, the WDDM host display-only drivers register with */
 void      NtDxgkInit(void);

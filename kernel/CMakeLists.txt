@@ -263,6 +263,7 @@ set(KERNEL_C_SOURCES
     nt/dxgklegacy.c
     nt/dxgkpaging.c
     nt/etw.c
+    nt/exwork.c
     nt/ex.c
     nt/exports.c
     nt/hidclass.c
