@@ -28,6 +28,10 @@
 #define POOL_FLAG_PAGED           0x0100ull
 /* POOL_TYPE */
 #define NonPagedPoolMustSucceed   2
+#define POOL_QUOTA_FAIL_INSTEAD_OF_RAISE 0x08
+#define POOL_RAISE_IF_ALLOCATION_FAILURE 0x10
+
+NT_API void *NtRaisePoolAllocationFailure(int type, UINT64 size, UINT32 tag);
 
 #define BUCKETS 256
 
@@ -105,6 +109,10 @@ NT_API void *nt_ExAllocatePoolWithTag(int type, UINT64 size, UINT32 tag)
     void *p = pool_alloc(size, tag, false, __builtin_return_address(0));
     if (!p && type == NonPagedPoolMustSucceed)
         KPANIC("*** STOP: 0x00000041 (MUST_SUCCEED_POOL_EMPTY): %llu bytes", (unsigned long long)size);
+    if (!p && (type & POOL_RAISE_IF_ALLOCATION_FAILURE)) {
+        /* The exception dispatcher must start in the driver that called us. */
+        __attribute__((musttail)) return NtRaisePoolAllocationFailure(type, size, tag);
+    }
     return p;
 }
 
@@ -169,23 +177,32 @@ void NtPoolDriverGone(NtDriver *drv)
 /* -----------------------------------------------------------------------
  * Step 30.2 part 2: interlocked S-lists
  *
- * Windows' S-lists are lock-free (a 128-bit compare-and-swap on the
- * header); NovaOS guards them with one spin lock, which a driver cannot
- * tell apart through the Exp* entry points it calls.
+ * The x64 header has the depth and sequence in its first word and
+ * the 16-byte-aligned entry pointer in the second. Serialize the
+ * exported mutations with one spin lock.
  * ----------------------------------------------------------------------- */
 static KSpinLock g_slist_lock = KSPINLOCK_INIT;
 
 NT_API void nt_ExInitializeSListHead(NT_SLIST_HEADER *h) { memset(h, 0, sizeof(*h)); }
 NT_API void nt_InitializeSListHead(NT_SLIST_HEADER *h) { memset(h, 0, sizeof(*h)); }
 
+static NT_SLIST_ENTRY *slist_first(NT_SLIST_HEADER *h)
+{
+    return (NT_SLIST_ENTRY *)(uintptr_t)(h->NextEntry & ~UINT64_C(15));
+}
+
+static void slist_set_depth(NT_SLIST_HEADER *h, UINT64 sequence, UINT16 depth)
+{
+    __atomic_store_n(&h->DepthAndSequence, (sequence & ~UINT64_C(0xffff)) | depth, __ATOMIC_RELAXED);
+}
+
 NT_API NT_SLIST_ENTRY *nt_ExpInterlockedPushEntrySList(NT_SLIST_HEADER *h, NT_SLIST_ENTRY *e)
 {
     IrqState s = spin_lock_irqsave(&g_slist_lock);
-    NT_SLIST_ENTRY *first = h->Next;
+    NT_SLIST_ENTRY *first = slist_first(h);
     e->Next = first;
-    h->Next = e;
-    h->Depth++;
-    h->Sequence++;
+    h->NextEntry = (UINT64)(uintptr_t)e;
+    __atomic_add_fetch(&h->DepthAndSequence, 0x10001, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&g_slist_lock, s);
     return first;
 }
@@ -193,8 +210,22 @@ NT_API NT_SLIST_ENTRY *nt_ExpInterlockedPushEntrySList(NT_SLIST_HEADER *h, NT_SL
 NT_API NT_SLIST_ENTRY *nt_ExpInterlockedPopEntrySList(NT_SLIST_HEADER *h)
 {
     IrqState s = spin_lock_irqsave(&g_slist_lock);
-    NT_SLIST_ENTRY *e = h->Next;
-    if (e) { h->Next = e->Next; h->Depth--; h->Sequence++; }
+    NT_SLIST_ENTRY *e = slist_first(h);
+    if (e) {
+        h->NextEntry = (UINT64)(uintptr_t)e->Next;
+        UINT64 depth_and_sequence = __atomic_load_n(&h->DepthAndSequence, __ATOMIC_RELAXED);
+        slist_set_depth(h, depth_and_sequence, (UINT16)(depth_and_sequence - 1));
+    }
+    spin_unlock_irqrestore(&g_slist_lock, s);
+    return e;
+}
+
+NT_API NT_SLIST_ENTRY *nt_ExpInterlockedFlushSList(NT_SLIST_HEADER *h)
+{
+    IrqState s = spin_lock_irqsave(&g_slist_lock);
+    NT_SLIST_ENTRY *e = slist_first(h);
+    h->NextEntry = 0;
+    slist_set_depth(h, __atomic_load_n(&h->DepthAndSequence, __ATOMIC_RELAXED), 0);
     spin_unlock_irqrestore(&g_slist_lock, s);
     return e;
 }
@@ -205,7 +236,10 @@ NT_API NT_SLIST_ENTRY *nt_InterlockedPushEntrySList(NT_SLIST_HEADER *h, NT_SLIST
 }
 NT_API NT_SLIST_ENTRY *nt_InterlockedPopEntrySList(NT_SLIST_HEADER *h) { return nt_ExpInterlockedPopEntrySList(h); }
 
-NT_API UINT16 nt_ExQueryDepthSList(NT_SLIST_HEADER *h) { return h->Depth; }
+NT_API UINT16 nt_ExQueryDepthSList(NT_SLIST_HEADER *h)
+{
+    return (UINT16)__atomic_load_n(&h->DepthAndSequence, __ATOMIC_RELAXED);
+}
 
 /* -----------------------------------------------------------------------
  * Lookaside lists: a cache of fixed-size blocks over the pool
@@ -266,7 +300,7 @@ NT_API void *nt_ExAllocateFromPagedLookasideList(NT_LOOKASIDE_LIST *l) { return 
 NT_API void nt_ExFreeToNPagedLookasideList(NT_LOOKASIDE_LIST *l, void *p)
 {
     l->TotalFrees++;
-    if (l->ListHead.Depth >= l->Depth) {
+    if (nt_ExQueryDepthSList(&l->ListHead) >= l->Depth) {
         l->FreeMisses++;
         ((NT_FREE_FUNCTION)l->Free)(p);
         return;
@@ -274,6 +308,74 @@ NT_API void nt_ExFreeToNPagedLookasideList(NT_LOOKASIDE_LIST *l, void *p)
     nt_ExpInterlockedPushEntrySList(&l->ListHead, (NT_SLIST_ENTRY *)p);
 }
 NT_API void nt_ExFreeToPagedLookasideList(NT_LOOKASIDE_LIST *l, void *p) { nt_ExFreeToNPagedLookasideList(l, p); }
+
+#define NT_LOOKASIDE_RAISE_ON_FAIL  0x01u
+#define NT_LOOKASIDE_FAIL_NO_RAISE  0x02u
+#define NT_LOOKASIDE_DEPTH_BASE    256u
+#define NT_LOOKASIDE_DEPTH_LIMIT   1024u
+
+static KSpinLock g_lookaside_ex_lock = KSPINLOCK_INIT;
+static NT_LIST_ENTRY g_paged_lookaside_ex = { &g_paged_lookaside_ex, &g_paged_lookaside_ex };
+static NT_LIST_ENTRY g_nonpaged_lookaside_ex = { &g_nonpaged_lookaside_ex, &g_nonpaged_lookaside_ex };
+
+static NT_API void lookaside_ex_pool_free(void *entry, NT_LOOKASIDE_LIST_EX *lookaside)
+{
+    (void)lookaside;
+    pool_free(entry, 0, false, __builtin_return_address(0));
+}
+
+NT_API NT_STATUS nt_ExInitializeLookasideListEx(NT_LOOKASIDE_LIST_EX *l, NT_ALLOCATE_FUNCTION_EX allocate,
+                                               NT_FREE_FUNCTION_EX free, int pool_type, UINT32 flags,
+                                               UINT64 size, UINT32 tag, UINT16 maximum_depth)
+{
+    /* Windows 8.1 accepts the base pool types with session, NX and cache attributes. */
+    if (maximum_depth && (maximum_depth < NT_LOOKASIDE_DEPTH_BASE || maximum_depth > NT_LOOKASIDE_DEPTH_LIMIT))
+        return NT_STATUS_INVALID_PARAMETER_8;
+    if (flags > NT_LOOKASIDE_FAIL_NO_RAISE)
+        return NT_STATUS_INVALID_PARAMETER_5;
+    if (((UINT32)pool_type & ~0x3e7u) || (pool_type & 3) == 3)
+        return NT_STATUS_INVALID_PARAMETER_4;
+
+    nt_InitializeSListHead(&l->ListHead);
+    l->Depth = 4;
+    l->MaximumDepth = maximum_depth ? maximum_depth : NT_LOOKASIDE_DEPTH_BASE;
+    l->TotalAllocates = l->AllocateMisses = l->TotalFrees = l->FreeMisses = 0;
+    l->LastTotalAllocates = l->LastAllocateMisses = 0;
+    l->Type = pool_type;
+    if (flags == NT_LOOKASIDE_RAISE_ON_FAIL) l->Type |= POOL_RAISE_IF_ALLOCATION_FAILURE;
+    if (flags == NT_LOOKASIDE_FAIL_NO_RAISE) l->Type |= POOL_QUOTA_FAIL_INSTEAD_OF_RAISE;
+    l->Tag = tag;
+    l->Size = (UINT32)(size < sizeof(void *) ? sizeof(void *) : size);
+    /* The default ignores the fourth x64 argument, leaving the driver's return
+     * address available for pool attribution and an allocation exception. */
+    l->Allocate = allocate ? (void *)allocate : (void *)nt_ExAllocatePoolWithTag;
+    l->Free = (void *)(free ? free : lookaside_ex_pool_free);
+
+    NT_LIST_ENTRY *head = (pool_type & 1) ? &g_paged_lookaside_ex : &g_nonpaged_lookaside_ex;
+    IrqState irq = spin_lock_irqsave(&g_lookaside_ex_lock);
+    l->ListEntry.Flink = head;
+    l->ListEntry.Blink = head->Blink;
+    head->Blink->Flink = &l->ListEntry;
+    head->Blink = &l->ListEntry;
+    spin_unlock_irqrestore(&g_lookaside_ex_lock, irq);
+    return NT_STATUS_SUCCESS;
+}
+
+NT_API void nt_ExDeleteLookasideListEx(NT_LOOKASIDE_LIST_EX *l)
+{
+    IrqState irq = spin_lock_irqsave(&g_lookaside_ex_lock);
+    l->ListEntry.Blink->Flink = l->ListEntry.Flink;
+    l->ListEntry.Flink->Blink = l->ListEntry.Blink;
+    spin_unlock_irqrestore(&g_lookaside_ex_lock, irq);
+
+    NT_FREE_FUNCTION_EX free = (NT_FREE_FUNCTION_EX)l->Free;
+    NT_SLIST_ENTRY *entry = nt_ExpInterlockedFlushSList(&l->ListHead);
+    while (entry) {
+        NT_SLIST_ENTRY *next = entry->Next;
+        free(entry, l);
+        entry = next;
+    }
+}
 
 /* -----------------------------------------------------------------------
  * ERESOURCE: a reader/writer lock
@@ -368,6 +470,15 @@ NT_API UINT32 nt_ExIsResourceAcquiredSharedLite(NT_ERESOURCE *r)
     UINT32 count = r->OwnerThread == thread ? (UINT32)r->ExclusiveCount : owner ? owner->count : 0;
     spin_unlock_irqrestore(&g_eres_lock, s);
     return count;
+}
+
+NT_API UINT8 nt_ExIsResourceAcquiredExclusiveLite(NT_ERESOURCE *r)
+{
+    void *thread = sched_current();
+    IrqState s = spin_lock_irqsave(&g_eres_lock);
+    bool exclusive = thread && r->OwnerThread == thread && r->ExclusiveCount > 0;
+    spin_unlock_irqrestore(&g_eres_lock, s);
+    return exclusive;
 }
 
 static void release_resource(NT_ERESOURCE *r, void *thread)

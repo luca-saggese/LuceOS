@@ -167,6 +167,7 @@ typedef NT_STATUS (NT_API *NT_IO_COMPLETION_ROUTINE)(NT_DEVICE_OBJECT *, NT_IRP 
 #define NT_IRP_MJ_READ                  0x03
 #define NT_IRP_MJ_WRITE                 0x04
 #define NT_IRP_MJ_DEVICE_CONTROL        0x0E
+#define NT_IRP_MJ_INTERNAL_DEVICE_CONTROL 0x0F
 #define NT_IRP_MJ_CLEANUP               0x12
 #define NT_IRP_MJ_POWER                 0x16
 #define NT_IRP_MJ_SYSTEM_CONTROL        0x17
@@ -644,6 +645,9 @@ struct _NT_DMA_ADAPTER {
 #define NT_STATUS_OBJECT_NAME_COLLISION    ((NT_STATUS)0xC0000035)
 #define NT_STATUS_NOT_SUPPORTED            ((NT_STATUS)0xC00000BB)
 #define NT_STATUS_INSUFFICIENT_RESOURCES   ((NT_STATUS)0xC000009A)
+#define NT_STATUS_INVALID_PARAMETER_4      ((NT_STATUS)0xC00000F2)
+#define NT_STATUS_INVALID_PARAMETER_5      ((NT_STATUS)0xC00000F3)
+#define NT_STATUS_INVALID_PARAMETER_8      ((NT_STATUS)0xC00000F6)
 #define NT_STATUS_DELETE_PENDING           ((NT_STATUS)0xC0000056)
 #define NT_STATUS_DEVICE_NOT_READY         ((NT_STATUS)0xC00000A3)
 #define NT_STATUS_DEVICE_BUSY              ((NT_STATUS)0x80000011)
@@ -702,13 +706,13 @@ typedef struct _NT_KMUTANT {
  * NovaOS guards the list with a lock rather than a 128-bit compare-and-
  * swap; Next is the list head, Depth the count. */
 typedef struct __attribute__((aligned(16))) _NT_SLIST_HEADER {
-    void              *Next;
-    unsigned short     Depth;
-    unsigned short     Sequence;
-    unsigned int       Reserved;
+    unsigned long long DepthAndSequence; /* 16-bit depth, 48-bit sequence */
+    unsigned long long NextEntry;       /* low four bits are reserved */
 } NT_SLIST_HEADER;
 
-typedef struct _NT_SLIST_ENTRY { struct _NT_SLIST_ENTRY *Next; } NT_SLIST_ENTRY;
+typedef struct __attribute__((aligned(16))) _NT_SLIST_ENTRY {
+    struct _NT_SLIST_ENTRY *Next;
+} NT_SLIST_ENTRY;
 
 /* ERESOURCE: a reader/writer lock.  NovaOS keeps the owner, the recursion
  * and reader counts and one wait event; the rest is Windows' padding. */
@@ -740,8 +744,18 @@ typedef struct __attribute__((aligned(16))) _NT_LOOKASIDE_LIST {
     unsigned int    Size;
     void           *Allocate;      /* the driver's own, or the pool's */
     void           *Free;
-    unsigned char   Reserved[0x80 - 0x40];
-} NT_LOOKASIDE_LIST, NT_PAGED_LOOKASIDE_LIST, NT_NPAGED_LOOKASIDE_LIST;
+    NT_LIST_ENTRY   ListEntry;
+    unsigned int    LastTotalAllocates, LastAllocateMisses;
+    unsigned char   Reserved[0x80 - 0x58];
+} NT_LOOKASIDE_LIST, NT_PAGED_LOOKASIDE_LIST, NT_NPAGED_LOOKASIDE_LIST, NT_LOOKASIDE_LIST_EX;
+
+typedef void *(NT_API *NT_ALLOCATE_FUNCTION_EX)(int PoolType, unsigned long long Size,
+                                               unsigned int Tag, NT_LOOKASIDE_LIST_EX *Lookaside);
+typedef void (NT_API *NT_FREE_FUNCTION_EX)(void *Entry, NT_LOOKASIDE_LIST_EX *Lookaside);
+
+_Static_assert(sizeof(NT_LOOKASIDE_LIST_EX) == 0x80, "LOOKASIDE_LIST_EX x64 size");
+_Static_assert(__builtin_offsetof(NT_LOOKASIDE_LIST_EX, Allocate) == 0x30, "LOOKASIDE_LIST_EX x64 Allocate");
+_Static_assert(__builtin_offsetof(NT_LOOKASIDE_LIST_EX, ListEntry) == 0x40, "LOOKASIDE_LIST_EX x64 ListEntry");
 
 /* IO_REMOVE_LOCK: holds off a device's removal while I/O is in flight. */
 typedef struct _NT_IO_REMOVE_LOCK {
@@ -770,7 +784,8 @@ typedef struct _NT_KWAIT_BLOCK { unsigned char Opaque[0x30]; } NT_KWAIT_BLOCK;
 /* The layouts as Windows x64 has them (offsets from the WDK's wdm.h) */
 #define NT_OFFSET(t, m) __builtin_offsetof(t, m)
 _Static_assert(sizeof(NT_KMUTEX) == 0x30 && NT_OFFSET(NT_KMUTANT, OwnerThread) == 0x28, "KMUTANT");
-_Static_assert(sizeof(NT_SLIST_HEADER) == 0x10 && sizeof(NT_ERESOURCE) == 0x68, "SLIST_HEADER, ERESOURCE");
+_Static_assert(sizeof(NT_SLIST_HEADER) == 0x10 && NT_OFFSET(NT_SLIST_HEADER, NextEntry) == 8 &&
+               sizeof(NT_SLIST_ENTRY) == 0x10 && sizeof(NT_ERESOURCE) == 0x68, "SLIST, ERESOURCE");
 _Static_assert(sizeof(NT_PAGED_LOOKASIDE_LIST) == 0x80 && NT_OFFSET(NT_LOOKASIDE_LIST, Size) == 0x2C &&
                NT_OFFSET(NT_LOOKASIDE_LIST, Allocate) == 0x30, "LOOKASIDE_LIST");
 _Static_assert(sizeof(NT_IO_REMOVE_LOCK) == 0x20 && NT_OFFSET(NT_IO_REMOVE_LOCK, RemoveEvent) == 0x08, "IO_REMOVE_LOCK");

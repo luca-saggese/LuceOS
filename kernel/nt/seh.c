@@ -500,6 +500,15 @@ NT_API __attribute__((noreturn)) void nt_ExRaiseStatus(NTSTATUS code)
     SehContext ctx; SEH_CAPTURE_CALLER(ctx);
     raise_from(&ctx, code, 0, NULL);
 }
+
+/* ExAllocatePoolWithTag tail-calls this with its own signature, so the
+ * captured caller is the PE driver and the kernel contributes no frame. */
+NT_API void *NtRaisePoolAllocationFailure(int type, UINT64 size, UINT32 tag)
+{
+    (void)type; (void)size; (void)tag;
+    SehContext ctx; SEH_CAPTURE_CALLER(ctx);
+    raise_from(&ctx, NT_STATUS_INSUFFICIENT_RESOURCES, 0, NULL);
+}
 NT_API __attribute__((noreturn)) void nt_ExRaiseAccessViolation(void)
 {
     SehContext ctx; SEH_CAPTURE_CALLER(ctx);
