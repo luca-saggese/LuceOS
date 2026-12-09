@@ -20,6 +20,7 @@
 #include "nt.h"
 #include "../ke/printf.h"
 #include "../lib/string.h"
+#include "../mm/section.h"
 #include "../mm/vmm.h"
 #include "../fs/ramfs.h"
 #include "../um/um.h"
@@ -215,18 +216,35 @@ static NT_STATUS section_handle(void *handle, UmObject *section, UINT32 access)
     return NT_STATUS_SUCCESS;
 }
 
-NT_API NTSTATUS nt_ZwCreateSection(void *handle, UINT32 access, NtObjectAttributes *oa, const INT64 *size,
-                                  UINT32 prot, UINT32 flags, ZwObject *file)
+static NT_STATUS create_section(const NtObjectAttributes *oa, const INT64 *size, UINT32 prot,
+                                UINT32 flags, ZwObject *file, UmObject **section)
 {
-    if (!handle || (size && *size < 0)) return NT_STATUS_INVALID_PARAMETER;
-    if (flags != 0x08000000) return NT_STATUS_NOT_SUPPORTED;      /* SEC_COMMIT */
+    if (size && *size < 0) return NT_STATUS_INVALID_PARAMETER;
+    bool image = flags == SEC_IMAGE || flags == SEC_IMAGE_NO_EXECUTE;
+    bool write_combine = flags == (SEC_COMMIT | SEC_WRITECOMBINE);
+    if (flags != SEC_COMMIT && !write_combine && !image) return NT_STATUS_NOT_SUPPORTED;
+    if (flags == SEC_IMAGE_NO_EXECUTE && prot != 0x02) return NT_STATUS_INVALID_PARAMETER;
     if (oa && oa->Length >= sizeof(*oa) && oa->SecurityDescriptor) return NT_STATUS_NOT_SUPPORTED;
     if (file && (file->magic != ZW_MAGIC || file->kind != ZW_FILE || !file->node))
         return NT_STATUS_INVALID_HANDLE;
     char name[256];
     if (!section_name(oa, name, sizeof(name))) return NT_STATUS_INVALID_PARAMETER;
+    NT_STATUS st = image
+        ? um_create_image_section_kernel(name, file ? file->node : NULL, section)
+        : um_create_section_kernel(name, size ? (UINT64)*size : 0, prot, file ? file->node : NULL,
+                                   write_combine, section);
+    if (write_combine)
+        kprintf("[NT] CreateSection SEC_COMMIT|SEC_WRITECOMBINE: bytes=%llu status=0x%08x\n",
+                size ? (unsigned long long)*size : 0, (UINT32)st);
+    return st;
+}
+
+NT_API NTSTATUS nt_ZwCreateSection(void *handle, UINT32 access, NtObjectAttributes *oa, const INT64 *size,
+                                  UINT32 prot, UINT32 flags, ZwObject *file)
+{
+    if (!handle) return NT_STATUS_INVALID_PARAMETER;
     UmObject *section;
-    NT_STATUS st = um_create_section_kernel(name, size ? (UINT64)*size : 0, prot, file ? file->node : NULL, &section);
+    NT_STATUS st = create_section(oa, size, prot, flags, file, &section);
     return NT_SUCCESS_(st) ? section_handle(handle, section, access) : st;
 }
 

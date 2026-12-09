@@ -16,8 +16,10 @@
 #include "../mm/vmm.h"
 #include "../lib/string.h"
 #include "../arch/x86_64/cpu.h"
+#include "../arch/x86_64/paging.h"
 #include "../net/tls.h"
 #include "../fs/persist.h"
+#include "../ldr/ldr.h"
 
 #define ST_SUCCESS                0x00000000u
 #define ST_ABANDONED              0x00000080u
@@ -1472,6 +1474,8 @@ typedef struct {
     RamNode *file;                  /* file-backed: written back on unmap, flush and destruction */
     bool writable;
     bool view_readonly;             /* um_map_frames_view: immutable permission ceiling */
+    bool image_layout;              /* immutable PE layout for kernel resource inspection */
+    bool write_combine;
     void (*release)(void *);        /* foreign frames (device memory): not ours to free; */
     void *release_ctx;              /* release(release_ctx) when the section goes */
     UINT8 *meta;                    /* a shared GPU resource's description (um_section_ioctl), or NULL */
@@ -1491,6 +1495,8 @@ bool um_section_view_write_allowed(const UmRegion *r)
 
 bool um_section_view_protect_allowed(const UmRegion *r, UINT32 protect)
 {
+    if (r && um_is_image_section(r->section))
+        return protect == 0x01 || protect == 0x02;            /* never executable */
     if (!section_view_readonly(r)) return true;
     switch (protect & 0xFF) {
     case 0x04: /* PAGE_READWRITE */
@@ -1551,8 +1557,11 @@ static void section_destroy(UmObject *o)
     if (sec->release) {
         kfree(sec->frames);
         sec->release(sec->release_ctx);
-    } else
+    } else {
+        if (sec->write_combine && !paging_set_frames_wc(sec->frames, sec->npages, false))
+            KPANIC("Failed to restore write-back caching for freed section frames");
         um_free_frames(sec->frames, sec->npages);
+    }
     kfree(sec->meta);
     kfree(sec);
     o->ptr = NULL;
@@ -1752,11 +1761,13 @@ static UINT32 create_section_object(UINT64 size, bool writable, RamNode *file, U
     return ST_SUCCESS;
 }
 
-UINT32 um_create_section_kernel(const char *name, UINT64 size, UINT32 protect, RamNode *file, UmObject **out)
+UINT32 um_create_section_kernel(const char *name, UINT64 size, UINT32 protect, RamNode *file,
+                                bool write_combine, UmObject **out)
 {
     bool writable = protect == 0x04 || protect == 0x40;
     if (!writable && protect != 0x02 && protect != 0x20 && protect != 0x08 && protect != 0x80)
         return ST_INVALID_PARAMETER;
+    if (write_combine && (file || (protect != 0x02 && protect != 0x04))) return ST_NOT_SUPPORTED_;
     if (file) {
         DesktopLock();
         if (!size) size = file->size;
@@ -1768,8 +1779,193 @@ UINT32 um_create_section_kernel(const char *name, UINT64 size, UINT32 protect, R
     UmObject *o;
     UINT32 st = create_section_object(size, writable, file, &o);
     if (st) return st;
+    if (write_combine) {
+        UmSection *sec = o->ptr;
+        if (!paging_set_frames_wc(sec->frames, sec->npages, true)) {
+            um_ob_unref(o);
+            return ST_NO_MEMORY;
+        }
+        sec->write_combine = true;
+    }
     if (name[0] && !ns_add(name, o)) { um_ob_unref(o); return STATUS_OBJECT_NAME_COLLISION; }
     *out = o;
+    return ST_SUCCESS;
+}
+
+typedef struct {
+    UINT32 size;
+    UINT32 headers;
+    size_t sections_at;
+    UINT16 sections;
+} SectionImage;
+
+/* The SizeOfImage and SizeOfHeaders offsets are common to PE32 and PE32+. */
+static bool section_image_layout(const RamNode *file, SectionImage *image)
+{
+    const UINT8 *data = (const UINT8 *)file->data;
+    size_t length = file->size;
+    IMAGE_DOS_HEADER dos;
+    if (length < sizeof(dos)) return false;
+    memcpy(&dos, data, sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < (INT32)sizeof(dos))
+        return false;
+
+    size_t nt = (size_t)dos.e_lfanew;
+    UINT32 signature;
+    IMAGE_FILE_HEADER coff;
+    if (nt > length || length - nt < sizeof(signature) + sizeof(coff)) return false;
+    memcpy(&signature, data + nt, sizeof(signature));
+    memcpy(&coff, data + nt + sizeof(signature), sizeof(coff));
+    size_t optional = nt + sizeof(signature) + sizeof(coff);
+    if (signature != IMAGE_NT_SIGNATURE || coff.SizeOfOptionalHeader < 64 ||
+        coff.SizeOfOptionalHeader > length - optional)
+        return false;
+
+    UINT16 magic;
+    memcpy(&magic, data + optional, sizeof(magic));
+    if (magic != 0x10B && magic != 0x20B) return false;
+    memcpy(&image->size, data + optional + offsetof(IMAGE_OPTIONAL_HEADER64, SizeOfImage), sizeof(image->size));
+    memcpy(&image->headers, data + optional + offsetof(IMAGE_OPTIONAL_HEADER64, SizeOfHeaders), sizeof(image->headers));
+    image->sections_at = optional + coff.SizeOfOptionalHeader;
+    image->sections = coff.NumberOfSections;
+    return image->size && image->headers <= image->size && image->headers <= length &&
+           image->sections_at <= image->headers &&
+           image->sections <= (image->headers - image->sections_at) / sizeof(IMAGE_SECTION_HEADER);
+}
+
+static void section_copy_image_bytes(UmSection *sec, UINT32 at, const UINT8 *source, UINT32 size)
+{
+    while (size) {
+        UINT32 offset = at & (PAGE_SIZE - 1);
+        UINT32 chunk = PAGE_SIZE - offset;
+        if (chunk > size) chunk = size;
+        memcpy((UINT8 *)um_frame_ptr(sec->frames[at / PAGE_SIZE]) + offset, source, chunk);
+        at += chunk;
+        source += chunk;
+        size -= chunk;
+    }
+}
+
+static bool section_fill_image(UmSection *sec, const RamNode *file, const SectionImage *image)
+{
+    const UINT8 *data = (const UINT8 *)file->data;
+    section_copy_image_bytes(sec, 0, data, image->headers);
+    UINT32 previous_end = image->headers;
+    for (UINT16 i = 0; i < image->sections; i++) {
+        IMAGE_SECTION_HEADER sh;
+        memcpy(&sh, data + image->sections_at + i * sizeof(sh), sizeof(sh));
+        UINT32 span = sh.VirtualSize ? sh.VirtualSize : sh.SizeOfRawData;
+        if (!span) continue;
+        if (sh.VirtualAddress < previous_end || sh.VirtualAddress > image->size ||
+            span > image->size - sh.VirtualAddress)
+            return false;
+        if (sh.SizeOfRawData && (sh.PointerToRawData > file->size ||
+            sh.SizeOfRawData > file->size - sh.PointerToRawData))
+            return false;
+        UINT32 copy = span < sh.SizeOfRawData ? span : sh.SizeOfRawData;
+        if (copy) section_copy_image_bytes(sec, sh.VirtualAddress, data + sh.PointerToRawData, copy);
+        previous_end = sh.VirtualAddress + span;
+    }
+    return true;
+}
+
+UINT32 um_create_image_section_kernel(const char *name, RamNode *file, UmObject **out)
+{
+    if (!file) return ST_INVALID_PARAMETER;
+    SectionImage image;
+    DesktopLock();
+    bool valid = !file->dir && RamfsLoad(file) && section_image_layout(file, &image);
+    DesktopUnlock();
+    if (!valid) return 0xC000007Bu;                          /* STATUS_INVALID_IMAGE_FORMAT */
+    if (image.size > 128 * 1024 * 1024) return ST_SECTION_TOO_BIG;
+
+    UmObject *o;
+    UINT32 st = create_section_object(image.size, false, NULL, &o);
+    if (st) return st;
+    UmSection *sec = o->ptr;
+    DesktopLock();
+    valid = RamfsLoad(file) && section_image_layout(file, &image) &&
+            image.size == sec->size && section_fill_image(sec, file, &image);
+    DesktopUnlock();
+    if (!valid) { um_ob_unref(o); return 0xC000007Bu; }
+    sec->image_layout = true;
+    sec->view_readonly = true;
+    if (name[0] && !ns_add(name, o)) { um_ob_unref(o); return STATUS_OBJECT_NAME_COLLISION; }
+    *out = o;
+    return ST_SUCCESS;
+}
+
+bool um_is_image_section(UmObject *o)
+{
+    return o && o->type == UO_SECTION && o->ptr && ((UmSection *)o->ptr)->image_layout;
+}
+
+typedef struct KernelSectionView {
+    struct KernelSectionView *next;
+    UmObject *section;
+    void *base;
+    UINT64 size;
+} KernelSectionView;
+
+static KSpinLock g_section_view_lock = KSPINLOCK_INIT;
+static KernelSectionView *g_section_views;
+
+UINT32 um_map_kernel_section(UmObject *o, void **base, UINT64 *size, UINT64 off, UINT32 protect)
+{
+    if (!o || o->type != UO_SECTION || !o->ptr) return ST_INVALID_HANDLE;
+    const UmSection *sec = o->ptr;
+    if (sec->release) return ST_NOT_SUPPORTED_;                  /* foreign frames need their own cache policy */
+    if (protect && protect != 0x02 && protect != 0x04) return ST_NOT_SUPPORTED_;
+    bool writable = !sec->view_readonly && sec->writable;
+    if (protect == 0x04 && !writable) return ST_ACCESS_VIOLATION;
+    writable = writable && protect != 0x02;
+    if (*base || (off & (PAGE_SIZE - 1)) || off >= sec->size) return ST_INVALID_PARAMETER;
+    if (sec->image_layout && (off || (*size && *size < sec->size))) return ST_INVALID_PARAMETER;
+    UINT64 available = sec->npages * PAGE_SIZE - off;
+    if (*size > available) return ST_INVALID_PARAMETER;
+    UINT64 bytes = *size ? ALIGN_UP(*size, PAGE_SIZE) : available;
+    KernelSectionView *view = kmalloc(sizeof(*view));
+    if (!view) return ST_NO_MEMORY;
+    const PADDR *frames = sec->frames + off / PAGE_SIZE;
+    view->base = writable ? kernel_map_frames(frames, bytes / PAGE_SIZE, false)
+                          : kernel_map_frames_readonly(frames, bytes / PAGE_SIZE);
+    if (!view->base) { kfree(view); return ST_NO_MEMORY; }
+    view->section = um_ob_ref(o);
+    view->size = bytes;
+    *base = view->base;
+    *size = view->size;
+    IrqState irq = spin_lock_irqsave(&g_section_view_lock);
+    view->next = g_section_views;
+    g_section_views = view;
+    spin_unlock_irqrestore(&g_section_view_lock, irq);
+    return ST_SUCCESS;
+}
+
+bool UmKernelImageViewRange(const void *base, size_t *bytes)
+{
+    IrqState irq = spin_lock_irqsave(&g_section_view_lock);
+    const KernelSectionView *view = g_section_views;
+    while (view && view->base != base) view = view->next;
+    if (view && !um_is_image_section(view->section)) view = NULL;
+    if (view) *bytes = ((const UmSection *)view->section->ptr)->size;
+    spin_unlock_irqrestore(&g_section_view_lock, irq);
+    return view != NULL;
+}
+
+UINT32 um_unmap_kernel_section(void *address)
+{
+    IrqState irq = spin_lock_irqsave(&g_section_view_lock);
+    KernelSectionView **link = &g_section_views;
+    while (*link && (UINT64)(uintptr_t)address - (UINT64)(uintptr_t)(*link)->base >= (*link)->size)
+        link = &(*link)->next;
+    KernelSectionView *view = *link;
+    if (view) *link = view->next;
+    spin_unlock_irqrestore(&g_section_view_lock, irq);
+    if (!view) return ST_NOT_MAPPED_VIEW;
+    kernel_unmap_frames(view->base, view->size / PAGE_SIZE);
+    section_writeback(view->section->ptr);
+    um_ob_unref(view->section);
+    kfree(view);
     return ST_SUCCESS;
 }
 
@@ -1882,6 +2078,8 @@ UINT32 um_map_section_object(UmProcess *p, UmObject *o, UINT64 *base_out, UINT64
     if (!p || !o || o->type != UO_SECTION) return ST_INVALID_HANDLE;
     UINT64 base = *base_out, view = *view_out;
     UmSection *sec = o->ptr;
+    if (sec->image_layout && (off || type || prot != 0x02 || (view && view < sec->size)))
+        return ST_INVALID_PARAMETER;
     if (off & 0xFFF) return ST_INVALID_PARAMETER;
     if (off >= sec->npages * PAGE_SIZE) return ST_INVALID_PARAMETER;
     if (!view && off < sec->size) view = sec->size - off;
@@ -1907,7 +2105,7 @@ UINT32 um_map_section_object(UmProcess *p, UmObject *o, UINT64 *base_out, UINT64
         if (!base) r = ST_NO_MEMORY;
     }
     if (r == ST_SUCCESS && !reg) {
-        reg = um_region_add(p, base, bytes, prot, false);
+        reg = um_region_add(p, base, bytes, prot, sec->image_layout);
         if (!reg) r = ST_NO_MEMORY;
     }
     if (r == ST_SUCCESS && !um_map_frames(p, base, sec->frames + off / PAGE_SIZE, npages, prot)) {

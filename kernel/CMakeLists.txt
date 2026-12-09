@@ -276,6 +276,7 @@ set(KERNEL_C_SOURCES
     nt/apc.c
     nt/cm.c
     nt/ke.c
+    nt/ldr_resource.c
     nt/ldr.c
     nt/driver_trace.c
     nt/verifier.c

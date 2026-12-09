@@ -523,7 +523,13 @@ UmProcess *um_kernel_pin_process(UmObject *process);
 void       um_kernel_unpin_process(UmProcess *p);
 UmProcess *um_kernel_reference_process(UmObject *process);
 void       um_kernel_dereference_process(UmProcess *p);
-UINT32     um_create_section_kernel(const char *name, UINT64 size, UINT32 protect, RamNode *file, UmObject **out);
+UINT32     um_create_section_kernel(const char *name, UINT64 size, UINT32 protect, RamNode *file,
+                                    bool write_combine, UmObject **out);
+bool       UmKernelImageViewRange(const void *base, size_t *bytes);
+UINT32     um_create_image_section_kernel(const char *name, RamNode *file, UmObject **out);
+bool       um_is_image_section(UmObject *o);
+UINT32     um_map_kernel_section(UmObject *o, void **base, UINT64 *size, UINT64 offset, UINT32 protect);
+UINT32     um_unmap_kernel_section(void *address);
 UINT32     um_open_section_kernel(const char *name, UINT32 access, bool check, UmObject **out);
 UINT32     um_map_section_object(UmProcess *p, UmObject *o, UINT64 *base, UINT64 offset, UINT64 *size,
                                   UINT32 type, UINT32 protect, UINT64 lo, UINT64 hi, UINT64 align);
