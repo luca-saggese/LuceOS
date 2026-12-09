@@ -1674,7 +1674,7 @@ static bool save_locked(void)
     UINT32 bkl = bkl_drop();                     /* (the disk drivers take what they need) */
     g_error = false;
     write_snapshot(&s);
-    bool ok = vol_sync() && !g_error;
+    bool ok = vol_sync() && !g_error && !s.partial;
     RamfsGiveBackAll();
     if (!s.partial) g_saved_changes = s.changes;
     if (s.root) {
