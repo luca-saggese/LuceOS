@@ -4550,7 +4550,9 @@ NT_STATUS DxgkRenderSubmitPaging(UINT64 luid, const DXGKARG_BUILDPAGINGBUFFER *o
     NT_STATUS st = NT_STATUS_NOT_SUPPORTED;
     if (!a || !a->started || !a->sched || !a->physical_dma || a->paging_node >= (UINT32)a->nodes)
         goto out;
-    if (p->DmaBufferSegmentId != a->legacy_mem.paging_segment ||
+    if (op->DmaSize != a->legacy_mem.paging_size ||
+        op->DmaBufferPrivateDataSize != a->legacy_mem.paging_private_size ||
+        p->DmaBufferSegmentId != a->legacy_mem.paging_segment ||
         (!p->DmaBufferSegmentId && (!p->DmaBufferPhysicalAddress ||
                                   (p->DmaBufferPhysicalAddress & (PAGE_SIZE - 1))))) {
         st = NT_STATUS_INVALID_PARAMETER;
@@ -4586,7 +4588,7 @@ NT_STATUS DxgkRenderSubmitPaging(UINT64 luid, const DXGKARG_BUILDPAGINGBUFFER *o
                 .DmaBufferSubmissionEndOffset = written,
                 .pDmaBufferPrivateData = p->pDmaBufferPrivateData,
                 .DmaBufferPrivateDataSize = p->DmaBufferPrivateDataSize,
-                .DmaBufferPrivateDataSubmissionEndOffset = priv_written ? priv_written : p->DmaBufferPrivateDataSize,
+                .DmaBufferPrivateDataSubmissionEndOffset = priv_written,
                 .Flags = DXGK_SUBMIT_PAGING,
             };
             st = ctx_queue(a, c, pkt);
