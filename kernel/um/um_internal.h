@@ -725,6 +725,7 @@ void       um_registry_init(void);
 void       um_registry_syscalls_init(void);
 void       um_registry_poll(void);   /* save the hive after changes (desktop thread) */
 void       um_registry_flush(void);  /* save the hive now if it changed */
+UINT32     um_registry_flush_key(const char *path);
 void       um_registry_pending_renames(void);   /* MoveFileEx(DELAY_UNTIL_REBOOT) operations, at boot */
 void       um_registry_process_gone(UmProcess *p);   /* drop the process's change watches */
 void       um_registry_environment(const char *sid,     /* the user's (HKEY_USERS\\<sid>\\Environment) */

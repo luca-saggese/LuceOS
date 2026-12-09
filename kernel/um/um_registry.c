@@ -29,6 +29,7 @@
 #include "../lib/string.h"
 #include "../mm/vmm.h"
 #include "../fs/ramfs.h"
+#include "../fs/persist.h"
 
 #define ST_SUCCESS               0x00000000u
 #define ST_BUFFER_OVERFLOW       0x80000005u
@@ -46,6 +47,8 @@
 #define ST_CANNOT_DELETE         0xC0000121u
 #define ST_INVALID_INFO_CLASS    0xC0000003u
 #define ST_TOO_MANY_HANDLES      0xC000011Fu
+#define ST_MEDIA_WRITE_PROTECTED 0xC00000A2u
+#define ST_IO_DEVICE_ERROR       0xC0000185u
 
 #define NAME_MAX_CHARS 255                  /* key names (values: 16383 on Windows) */
 #define VALUE_NAME_MAX 16383
@@ -1293,37 +1296,71 @@ static bool load_hive(const UINT8 *d, UINT32 n)
     return false;
 }
 
-/* Write the hive when it has been quiet for a second (desktop thread) */
+static UINT32 save_hive(bool immediate)
+{
+    Buf b = { 0 };
+    /* Serialize the snapshot and file update against other flushes.
+     * Drop the registry tree lock before calling the file system. */
+    FsLock();
+    um_lock_excl(&g_reg);
+    if (!g_dirty || (!immediate && sched_ticks() - g_dirty_ticks < 100)) {
+        um_unlock_excl(&g_reg);
+        FsUnlock();
+        return ST_SUCCESS;
+    }
+    put(&b, "NOVAREG1", 8);
+    save_key(&b, g_root, 0);
+    put(&b, "E", 1);
+    if (!b.bad) g_dirty = false;
+    um_unlock_excl(&g_reg);
+    UINT32 status = ST_NO_MEMORY;
+    if (!b.bad) {
+        RamNode *dir = RamfsResolve(NULL, "\\Windows\\System32");
+        RamNode *cfg = dir ? RamfsCreate(dir, "config", true) : NULL;
+        RamNode *f = cfg ? RamfsCreate(cfg, "REGISTRY.DAT", false) : NULL;
+        status = f && RamfsWrite(f, (const char *)b.p, b.n) ? ST_SUCCESS :
+                 dir && RamfsReadOnly(dir) ? ST_MEDIA_WRITE_PROTECTED : ST_IO_DEVICE_ERROR;
+    }
+    if (status != ST_SUCCESS) {
+        um_lock_excl(&g_reg);
+        g_dirty = true;
+        g_dirty_ticks = sched_ticks();
+        um_unlock_excl(&g_reg);
+    }
+    FsUnlock();
+    kfree(b.p);
+    return status;
+}
+
+/* Write the hive when it has been quiet for a second (desktop thread). */
 static void release_spent(void);
 
 void um_registry_poll(void)
 {
     release_spent();
     if (!g_dirty || sched_ticks() - g_dirty_ticks < 100) return;
-    Buf b = { 0 };
-    um_lock_excl(&g_reg);
-    g_dirty = false;
-    put(&b, "NOVAREG1", 8);
-    save_key(&b, g_root, 0);
-    put(&b, "E", 1);
-    um_unlock_excl(&g_reg);
-    if (b.bad) { kprintf("[REG] The registry is too large to save\n"); kfree(b.p); return; }
-    FsLock();
-    RamNode *dir = RamfsResolve(NULL, "\\Windows\\System32");
-    RamNode *cfg = dir ? RamfsCreate(dir, "config", true) : NULL;
-    RamNode *f = cfg ? RamfsCreate(cfg, "REGISTRY.DAT", false) : NULL;
-    bool ok = f && RamfsWrite(f, (const char *)b.p, b.n);
-    FsUnlock();
-    if (!ok) kprintf("[REG] Saving the registry failed\n");
-    kfree(b.p);
+    UINT32 status = save_hive(false);
+    if (status) kprintf("[REG] Saving the registry failed (0x%08x)\n", status);
 }
 
 /* Write the hive now if it has unsaved changes (before a restart) */
 void um_registry_flush(void)
 {
-    if (!g_dirty) return;
-    g_dirty_ticks = 0;
-    um_registry_poll();
+    UINT32 status = save_hive(true);
+    if (status) kprintf("[REG] Saving the registry failed (0x%08x)\n", status);
+}
+
+static UINT32 flush_hive_to_disk(void)
+{
+    UINT32 status = save_hive(true);
+    if (status) return status;
+    return PersistSync() ? ST_SUCCESS : ST_IO_DEVICE_ERROR;
+}
+
+UINT32 um_registry_flush_key(const char *path)
+{
+    if (!um_registry_key_exists(path)) return ST_KEY_DELETED;
+    return flush_hive_to_disk();
 }
 
 void um_registry_init(void)
@@ -2140,9 +2177,11 @@ static UINT64 sys_flush_key(UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a4)
     UmObject *o;
     RegKey *k = key_of(a1, &o);
     if (!k) return ST_INVALID_HANDLE;
+    um_lock_shared(&g_reg);
+    bool deleted = k->deleted;
+    um_unlock_shared(&g_reg);
     um_ob_unref(o);
-    if (g_dirty) g_dirty_ticks = 0;                         /* the next poll writes it */
-    return ST_SUCCESS;
+    return deleted ? ST_KEY_DELETED : flush_hive_to_disk();
 }
 
 /* NtRenameKey(HANDLE, PUNICODE_STRING NewName) */
